@@ -328,6 +328,41 @@ impl Drop for WindowEvents {
     }
 }
 
+#[test]
+fn replacing_window_token_discards_old_events_and_scheduled_checks() {
+    let hwnd = 17 as HWND;
+    let mut monitor = WindowEvents {
+        hooks: Vec::new(),
+        checks: HashMap::new(),
+        _registration_thread: PhantomData,
+    };
+    let show = |token| {
+        EVENTS.with(|events| {
+            events
+                .borrow_mut()
+                .pending
+                .entry((hwnd as usize, token))
+                .or_default()
+                .record(EVENT_OBJECT_SHOW, true);
+        });
+    };
+    monitor.set_targets([(hwnd, 1, true, false)]);
+    show(1);
+    assert_eq!(monitor.take_ready().ready, [(hwnd, 1)]);
+    assert!(monitor.next_delay_ms().is_some());
+    show(1);
+    monitor.set_targets([(hwnd, 2, true, true)]);
+    assert!(monitor.next_delay_ms().is_none());
+    let stale = monitor.take_ready();
+    assert!(!stale.has_window_events);
+    assert!(stale.ready.is_empty() && stale.taskbar.is_empty());
+    show(2);
+    let current = monitor.take_ready();
+    assert_eq!(current.ready, [(hwnd, 2)]);
+    assert_eq!(current.taskbar, [(hwnd, 2)]);
+    assert!(monitor.next_delay_ms().is_none());
+}
+
 unsafe extern "system" fn window_event(
     _hook: HWINEVENTHOOK,
     event: u32,

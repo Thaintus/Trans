@@ -65,6 +65,18 @@ Invoke-TransReleaseVersionTransaction -Workspace $success -Publish {
 }
 Assert-Condition ((Get-TransReleaseVersionPlan $success).CurrentVersion -ceq '2.0.2') '第二次成功版本未保留'
 
+$explicit = New-VersionFixture 'explicit' '3.2.65535'
+Invoke-TransReleaseVersionTransaction -Workspace $explicit -Version '3.3.0' -Publish {
+    param($version)
+    Assert-Condition ($version -ceq '3.3.0') '发布回调未收到指定版本'
+    Assert-Condition ((Get-TransReleaseVersionPlan $explicit).CurrentVersion -ceq $version) '指定版本未同步到两个版本文件'
+}
+$original = @(Get-FixtureBytes $explicit)
+foreach ($invalid in @('3.3.0', '3.2.99', '3.4', '3.3.1-beta', '3.65536.0')) {
+    Assert-Fails { Invoke-TransReleaseVersionTransaction -Workspace $explicit -Version $invalid -Publish { throw 'publish must not run' } } '指定版本'
+}
+Assert-Condition ((@(Get-FixtureBytes $explicit) -join ',') -ceq ($original -join ',')) '拒绝指定版本后修改了文件'
+
 $failure = New-VersionFixture 'publish-failure'
 $original = @(Get-FixtureBytes $failure)
 Assert-Fails {

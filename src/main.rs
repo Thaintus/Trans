@@ -17,6 +17,8 @@ mod localization;
 #[cfg(windows)]
 mod mini_list;
 #[cfg(windows)]
+mod mini_orientation_icon;
+#[cfg(windows)]
 mod picker_overlay;
 #[cfg(windows)]
 mod presentation;

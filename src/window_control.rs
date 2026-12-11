@@ -36,6 +36,16 @@ pub struct WindowInfo {
     pub thread_id: u32,
 }
 
+impl WindowInfo {
+    pub(crate) fn identity(&self) -> (HWND, u32, u32) {
+        (self.hwnd, self.process_id, self.thread_id)
+    }
+}
+
+pub(crate) fn same_window(left: &WindowInfo, right: &WindowInfo) -> bool {
+    left.identity() == right.identity()
+}
+
 #[derive(Clone, Debug)]
 pub struct ChangedWindowInfo {
     pub window: WindowInfo,
@@ -174,7 +184,7 @@ impl WindowController {
 
     pub fn watch_selection(&mut self, window: &WindowInfo) -> Result<(), String> {
         if let Some(selection) = self.selection.as_ref() {
-            if same_identity(&selection.window, window) && self.owns_selection(selection) {
+            if same_window(&selection.window, window) && self.owns_selection(selection) {
                 self.validate_managed_target(window)?;
                 return Ok(());
             }
@@ -236,7 +246,7 @@ impl WindowController {
                 self.forget_stale(key);
                 return Err(tr("原窗口已关闭或窗口标记已失效，请刷新列表后重新选择", "The original window has closed or its marker is invalid; refresh the list and select again").into());
             }
-            if !same_identity(&previous.window, window) {
+            if !same_window(&previous.window, window) {
                 return Err(tr(
                     "选中的窗口身份已变化，请刷新列表后重新选择",
                     "The selected window identity changed; refresh the list and select again",
@@ -515,7 +525,7 @@ impl WindowController {
             && self
                 .changed
                 .get(&(window.hwnd as usize))
-                .is_some_and(|tracked| same_identity(&tracked.window, window))
+                .is_some_and(|tracked| same_window(&tracked.window, window))
     }
 
     pub fn check_container_compatibility(&self, window: &WindowInfo) -> Result<(), String> {
@@ -638,28 +648,17 @@ impl WindowController {
 
     pub fn event_targets(&self) -> Vec<(HWND, usize, bool, bool)> {
         self.changed
-            .values()
-            .filter(|tracked| {
-                self.owns(tracked)
-                    || self
-                        .containers
-                        .contains_key(&(tracked.window.hwnd as usize))
-            })
-            .map(|tracked| {
-                (
-                    tracked.window.hwnd,
-                    tracked.token,
-                    !self
-                        .container_restores
-                        .contains(&(tracked.window.hwnd as usize))
-                        && (self
-                            .containers
-                            .contains_key(&(tracked.window.hwnd as usize))
-                            || tracked.desired_transparency.is_some()
-                            || (tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled)),
-                    self.containers
-                        .contains_key(&(tracked.window.hwnd as usize)),
-                )
+            .iter()
+            .filter_map(|(key, tracked)| {
+                let container = self.containers.contains_key(key);
+                if !container && !self.owns(tracked) {
+                    return None;
+                }
+                let maintain = !self.container_restores.contains(key)
+                    && (container
+                        || tracked.desired_transparency.is_some()
+                        || (tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled));
+                Some((tracked.window.hwnd, tracked.token, maintain, container))
             })
             .collect()
     }
@@ -968,9 +967,7 @@ impl WindowController {
         self.changed
             .get(&(window.hwnd as usize))
             .is_some_and(|tracked| {
-                tracked.taskbar_hidden
-                    && same_identity(&tracked.window, window)
-                    && self.owns(tracked)
+                tracked.taskbar_hidden && same_window(&tracked.window, window) && self.owns(tracked)
             })
     }
 
@@ -1080,7 +1077,7 @@ impl WindowController {
             self.forget_stale(key);
             return Err(tr("原窗口已关闭或窗口标记已失效，已清理旧记录", "The original window has closed or its marker is invalid; the stale record was removed").into());
         }
-        if !same_identity(&tracked.window, window) {
+        if !same_window(&tracked.window, window) {
             return Err(tr(
                 "选中的窗口身份与已修改窗口不一致，请刷新列表",
                 "The selected window does not match the modified window; refresh the list",
@@ -1182,7 +1179,7 @@ impl WindowController {
         self.changed
             .get(&(window.hwnd as usize))
             .is_some_and(|tracked| {
-                same_identity(&tracked.window, window)
+                same_window(&tracked.window, window)
                     && (self.owns(tracked) || self.containers.contains_key(&(window.hwnd as usize)))
             })
     }
@@ -1194,7 +1191,7 @@ impl WindowController {
     ) -> Result<bool, String> {
         let key = tracked.window.hwnd as usize;
         if let Some(current) = self.changed.get_mut(&(tracked.window.hwnd as usize)) {
-            if current.token == tracked.token && same_identity(&current.window, &tracked.window) {
+            if current.token == tracked.token && same_window(&current.window, &tracked.window) {
                 // 恢复请求立即撤销自动维护，失败时也不能重新施加透明度或隐藏任务栏
                 current.desired_transparency = None;
                 current.desired_topmost = None;
@@ -1284,7 +1281,7 @@ impl WindowController {
             "该窗口不在已调整列表中，请刷新列表后重试",
             "The window is not in the managed list; refresh the list and try again",
         ))?;
-        if !same_identity(&tracked.window, window) {
+        if !same_window(&tracked.window, window) {
             return Err(tr(
                 "目标窗口身份已变化，请刷新列表后重试",
                 "The target window identity changed; refresh the list and try again",
@@ -1312,7 +1309,7 @@ impl WindowController {
 
     fn require_selection(&self, window: &WindowInfo) -> Result<(), String> {
         if self.selection.as_ref().is_some_and(|selection| {
-            same_identity(&selection.window, window) && self.owns_selection(selection)
+            same_window(&selection.window, window) && self.owns_selection(selection)
         }) {
             Ok(())
         } else {
@@ -1334,7 +1331,7 @@ impl WindowController {
 
     fn note_transparency_mutation(&mut self, tracked: &ChangedWindow) {
         if let Some(current) = self.changed.get_mut(&(tracked.window.hwnd as usize)) {
-            if current.token == tracked.token && same_identity(&current.window, &tracked.window) {
+            if current.token == tracked.token && same_window(&current.window, &tracked.window) {
                 current.transparency_modified = true;
             }
         }
@@ -1347,7 +1344,7 @@ impl WindowController {
         failures: &mut Vec<String>,
     ) {
         if let Some(current) = self.changed.get_mut(&(tracked.window.hwnd as usize)) {
-            if current.token == tracked.token && same_identity(&current.window, &tracked.window) {
+            if current.token == tracked.token && same_window(&current.window, &tracked.window) {
                 // 消息去重不影响退避，重复失败仍按次数延长暂停时间
                 current.maintenance_failures = current.maintenance_failures.saturating_add(1);
                 let delay = match current.maintenance_failures {
@@ -1774,12 +1771,6 @@ fn window_identity_gone(window: &WindowInfo) -> bool {
             && process_id != 0
             && (thread_id != window.thread_id || process_id != window.process_id)
     }
-}
-
-fn same_identity(left: &WindowInfo, right: &WindowInfo) -> bool {
-    left.hwnd == right.hwnd
-        && left.process_id == right.process_id
-        && left.thread_id == right.thread_id
 }
 
 unsafe fn protected_window(hwnd: HWND) -> bool {

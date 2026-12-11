@@ -10,7 +10,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::localization::tr;
 use crate::ui_theme;
-use crate::window_control::WindowInfo;
+use crate::window_control::{same_window, WindowInfo};
 
 #[derive(Clone)]
 pub struct Entry {
@@ -59,32 +59,27 @@ fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
 }
 
-fn same_window(left: &WindowInfo, right: &WindowInfo) -> bool {
-    left.hwnd == right.hwnd
-        && left.process_id == right.process_id
-        && left.thread_id == right.thread_id
-}
-
 fn same_entry(left: &Entry, right: &Entry) -> bool {
     same_window(&left.window, &right.window) && left.token == right.token
 }
 
-fn column_widths(capacity: i32, dpi: u32, show_icons: bool) -> [i32; 2] {
+pub(crate) fn content_widths(capacity: i32, dpi: u32, show_icons: bool) -> [i32; 2] {
     let percent = ui_theme::pixels(38, dpi);
     let standard = crate::list_layout::column_capacity((100 * u64::from(dpi)).div_ceil(96) as i32);
-    let reserved = if show_icons {
-        // 图标模式下将新增宽度均分给名称与百分比，避免百分比出现时名称倒退
-        ((capacity - (standard - percent)).max(0) / 2).min(percent)
-    } else if capacity >= standard {
-        percent
-    } else {
-        0
-    };
+    // 提前预留百分比宽度，使名称在百分比出现时不会变短；有图标时均分新增空间
+    let extra = (capacity - (standard - percent)).max(0);
+    let reserved = (extra / if show_icons { 2 } else { 1 }).min(percent);
     // 只显示完整的百分比列，预留期间仍保留单元格中的真实数值
     [
         capacity - reserved,
         if reserved == percent { percent } else { 0 },
     ]
+}
+
+fn column_widths(capacity: i32, dpi: u32, show_icons: bool, horizontal: bool) -> [i32; 2] {
+    let [name, percent] = content_widths(capacity, dpi, show_icons);
+    // 横版让实际列、选区和点击区域填满列表，名称内容仍按原来的节奏展开
+    [if horizontal { capacity - percent } else { name }, percent]
 }
 
 unsafe fn set_cell(hwnd: HWND, row: usize, column: i32, value: &str) -> bool {
@@ -368,45 +363,15 @@ impl MiniList {
     }
 
     pub unsafe fn fit_columns(&self) {
-        if IsWindow(self.hwnd) == 0
-            || crate::list_layout::is_preparing(self.hwnd)
-            || self.fitting.replace(true)
-        {
+        if IsWindow(self.hwnd) == 0 {
             return;
         }
         let dpi = GetDpiForWindow(self.hwnd).max(96);
         let show_icons = SendMessageW(self.hwnd, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) != 0;
-        // 先缩窄再扩宽，复算滚动条出现或消失后的客户区宽度
-        for _ in 0..3 {
-            let mut bounds: RECT = zeroed();
-            if GetClientRect(self.hwnd, &mut bounds) == 0 || bounds.right <= bounds.left {
-                break;
-            }
-            let width = bounds.right - bounds.left;
-            let capacity = crate::list_layout::column_capacity(width);
-            let widths = column_widths(capacity, dpi, show_icons);
-            for shrinking in [true, false] {
-                for (index, target) in widths.into_iter().enumerate() {
-                    let current = SendMessageW(self.hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
-                    if current != target && (current > target) == shrinking {
-                        SendMessageW(self.hwnd, LVM_SETCOLUMNWIDTH, index, target as isize);
-                    }
-                }
-            }
-            let offset = GetScrollPos(self.hwnd, SB_HORZ);
-            if offset != 0 {
-                SendMessageW(self.hwnd, LVM_SCROLL, (-offset) as usize, 0);
-            }
-            if GetWindowLongPtrW(self.hwnd, GWL_STYLE) as u32 & WS_HSCROLL != 0 {
-                ShowScrollBar(self.hwnd, SB_HORZ, 0);
-            }
-            let mut current: RECT = zeroed();
-            if GetClientRect(self.hwnd, &mut current) == 0 || current.right - current.left == width
-            {
-                break;
-            }
-        }
-        self.fitting.set(false);
+        let horizontal = crate::app::mini_horizontal_active();
+        crate::list_layout::fit_columns(self.hwnd, &self.fitting, |capacity| {
+            column_widths(capacity, dpi, show_icons, horizontal)
+        });
     }
 }
 
@@ -415,23 +380,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn widening_icon_rows_preserves_name_width_and_shows_whole_percentages() {
-        for dpi in [96, 120, 144, 192] {
+    fn widening_rows_preserves_name_width_and_shows_whole_percentages() {
+        for dpi in [96, 110, 120, 137, 144, 168, 192, 240] {
             let percent = ui_theme::pixels(38, dpi);
-            let mut previous = 0;
-            for capacity in 0..=ui_theme::pixels(160, dpi) {
-                let [name, shown] = column_widths(capacity, dpi, true);
-                assert!(name >= previous);
-                assert!(shown == 0 || shown == percent);
-                assert!(name + shown <= capacity);
-                previous = name;
+            for icons in [false, true] {
+                let mut previous = 0;
+                for capacity in 0..=ui_theme::pixels(160, dpi) {
+                    let [name, shown] = content_widths(capacity, dpi, icons);
+                    assert_eq!(column_widths(capacity, dpi, icons, false), [name, shown]);
+                    let horizontal = column_widths(capacity, dpi, icons, true);
+                    assert_eq!(horizontal, [capacity - shown, shown]);
+                    assert!(horizontal[0] >= name);
+                    assert!(name >= previous);
+                    assert!(shown == 0 || shown == percent);
+                    assert!(name + shown <= capacity);
+                    previous = name;
+                }
+                assert_eq!(
+                    content_widths(ui_theme::pixels(160, dpi), dpi, icons)[1],
+                    percent
+                );
             }
-            assert_eq!(
-                column_widths(ui_theme::pixels(160, dpi), dpi, true)[1],
-                percent
-            );
         }
-        assert_eq!(column_widths(98, 96, false), [98, 0]);
-        assert_eq!(column_widths(99, 96, false), [61, 38]);
+        assert_eq!(content_widths(98, 96, false), [61, 0]);
+        assert_eq!(content_widths(99, 96, false), [61, 38]);
     }
 }

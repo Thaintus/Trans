@@ -54,10 +54,12 @@ pub struct Settings {
     pub restore_hotkey: Option<Hotkey>,
     pub preset_levels: [u8; 5],
     pub mini_mode: bool,
+    pub mini_horizontal: bool,
     // 内部布局兼容标记，用于区分旧横向迷你几何，并非用户功能开关
     pub mini_vertical_layout: bool,
     pub main_window: Option<WindowGeometry>,
     pub mini_window: Option<WindowGeometry>,
+    pub mini_horizontal_window: Option<WindowGeometry>,
 }
 
 impl Default for Settings {
@@ -73,9 +75,11 @@ impl Default for Settings {
             restore_hotkey: Some(Hotkey::default()),
             preset_levels: DEFAULT_PRESET_LEVELS,
             mini_mode: false,
+            mini_horizontal: false,
             mini_vertical_layout: false,
             main_window: None,
             mini_window: None,
+            mini_horizontal_window: None,
         }
     }
 }
@@ -114,9 +118,10 @@ impl Settings {
             )
             .into());
         }
-        if self
-            .mini_window
-            .is_some_and(|geometry| !geometry.is_valid())
+        if [self.mini_window, self.mini_horizontal_window]
+            .into_iter()
+            .flatten()
+            .any(|geometry| !geometry.is_valid())
         {
             return Err(tr(
                 "迷你窗口位置或大小无效",
@@ -165,7 +170,7 @@ impl Settings {
             tr("设置临时文件", "temporary settings file"),
         )?;
         let mut content = format!(
-            "; Trans settings\nlanguage={}\ndefault_container={}\nclose_to_tray={}\nself_transparency={}\nshow_icons={}\nshow_window_name={}\nprivacy_mode={}\nrestore_hotkey={}\npreset_1={}\npreset_2={}\npreset_3={}\npreset_4={}\npreset_5={}\nmini_mode={}\nmini_vertical_layout={}\n",
+            "; Trans settings\nlanguage={}\ndefault_container={}\nclose_to_tray={}\nself_transparency={}\nshow_icons={}\nshow_window_name={}\nprivacy_mode={}\nrestore_hotkey={}\npreset_1={}\npreset_2={}\npreset_3={}\npreset_4={}\npreset_5={}\nmini_mode={}\nmini_horizontal={}\nmini_vertical_layout={}\n",
             self.language.as_str(),
             self.default_container,
             self.close_to_tray,
@@ -180,19 +185,20 @@ impl Settings {
             self.preset_levels[3],
             self.preset_levels[4],
             self.mini_mode,
+            self.mini_horizontal,
             self.mini_vertical_layout,
         );
-        if let Some(geometry) = self.main_window {
-            content.push_str(&format!(
-                "main_window={},{},{},{}\n",
-                geometry.x, geometry.y, geometry.width, geometry.height
-            ));
-        }
-        if let Some(geometry) = self.mini_window {
-            content.push_str(&format!(
-                "mini_window={},{},{},{}\n",
-                geometry.x, geometry.y, geometry.width, geometry.height
-            ));
+        for (key, geometry) in [
+            ("main_window", self.main_window),
+            ("mini_window", self.mini_window),
+            ("mini_horizontal_window", self.mini_horizontal_window),
+        ] {
+            if let Some(geometry) = geometry {
+                content.push_str(&format!(
+                    "{key}={},{},{},{}\n",
+                    geometry.x, geometry.y, geometry.width, geometry.height
+                ));
+            }
         }
 
         if let Err(error) = file
@@ -328,7 +334,11 @@ fn parse_settings(content: &str) -> Result<Settings, String> {
             // 位置数据损坏时仅放弃窗口布局，不丢弃用户其他设置
             "main_window" => settings.main_window = WindowGeometry::parse(value),
             "mini_window" => settings.mini_window = WindowGeometry::parse(value),
+            "mini_horizontal_window" => {
+                settings.mini_horizontal_window = WindowGeometry::parse(value)
+            }
             "mini_mode" => settings.mini_mode = parse_bool(value, key, index + 1)?,
+            "mini_horizontal" => settings.mini_horizontal = parse_bool(value, key, index + 1)?,
             "mini_vertical_layout" => {
                 settings.mini_vertical_layout = parse_bool(value, key, index + 1)?;
             }
@@ -407,7 +417,9 @@ fn known_key(key: &str) -> bool {
         "language"
             | "main_window"
             | "mini_window"
+            | "mini_horizontal_window"
             | "mini_mode"
+            | "mini_horizontal"
             | "mini_vertical_layout"
             | "default_container"
             | "close_to_tray"
@@ -553,8 +565,31 @@ mod tests {
         assert_eq!(settings.self_transparency, 0);
         assert!(!settings.show_icons);
         assert!(!settings.privacy_mode);
+        assert!(!settings.mini_horizontal);
+        assert_eq!(settings.mini_horizontal_window, None);
         assert_eq!(settings.restore_hotkey, Some(Hotkey::default()));
         assert_eq!(settings.preset_levels, DEFAULT_PRESET_LEVELS);
+    }
+
+    #[test]
+    fn mini_direction_has_separate_window_bounds_and_preserves_legacy_layout() {
+        let original = "mini_mode=true\nmini_vertical_layout=true\nmain_window=50,10,350,610\nmini_window=100,60,170,365\n";
+        let legacy = parse_settings(original).unwrap();
+        assert!(!legacy.mini_horizontal);
+        assert!(legacy.mini_vertical_layout);
+        assert_eq!(legacy.mini_horizontal_window, None);
+
+        let updated = parse_settings(&format!(
+            "{original}mini_horizontal=true\nmini_horizontal_window=-20,70,350,108\n"
+        ))
+        .unwrap();
+        assert!(updated.mini_horizontal);
+        assert_eq!(updated.main_window, WindowGeometry::parse("50,10,350,610"));
+        assert_eq!(updated.mini_window, WindowGeometry::parse("100,60,170,365"));
+        assert_eq!(
+            updated.mini_horizontal_window,
+            WindowGeometry::parse("-20,70,350,108")
+        );
     }
 
     #[test]

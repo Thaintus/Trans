@@ -32,7 +32,7 @@ use crate::settings::{Settings, WindowGeometry, MAX_SELF_TRANSPARENCY};
 use crate::settings_panel::SettingsPanel;
 use crate::tray::{self, TrayIcon};
 use crate::ui_theme::{self, ButtonStyle, ACCENT, MUTED, TEXT};
-use crate::window_control::{self, ChangedWindowInfo, WindowController, WindowInfo};
+use crate::window_control::{self, same_window, ChangedWindowInfo, WindowController, WindowInfo};
 use crate::window_events::WindowEvents;
 use crate::window_redraw::{position_affects_surface, WindowRedraw};
 use crate::window_search::{display_title, filter_windows};
@@ -106,6 +106,7 @@ const ID_MINI_LIST: i32 = 134;
 const ID_MINI_BACK: i32 = 135;
 const ID_MINI_TITLE: i32 = 136;
 const ID_MINI_OPEN: i32 = 137;
+const ID_MINI_ORIENTATION: i32 = 138;
 const ID_SETTINGS_TITLE: i32 = 140;
 const ID_SETTINGS_BACK: i32 = 141;
 const ID_CLOSE_TO_TRAY: i32 = 142;
@@ -147,9 +148,13 @@ const WIDTH: i32 = 340;
 const HEIGHT: i32 = 364;
 const MIN_WIDTH: i32 = 300;
 const MINI_WIDTH: i32 = 168;
-const MINI_MIN_WIDTH: i32 = 37;
+const MINI_MIN_WIDTH: i32 = 35;
 const MINI_HEIGHT: i32 = 340;
 const MINI_MIN_HEIGHT: i32 = 150;
+const MINI_HORIZONTAL_WIDTH: i32 = 340;
+const MINI_HORIZONTAL_HEIGHT: i32 = 84;
+const MINI_HORIZONTAL_MIN_WIDTH: i32 = 150;
+const MINI_HORIZONTAL_MIN_HEIGHT: i32 = 35;
 const MINI_DETAIL_TITLE_MIN_HEIGHT: i32 = 190;
 const MINI_DETAIL_TITLE_MIN_WIDTH: i32 = 100;
 const SELF_SLIDER_WIDTH: i32 = 88;
@@ -165,6 +170,7 @@ thread_local! {
     static MINI_FRAME: crate::container_frame::ContainerFrame = const { crate::container_frame::ContainerFrame::close_only() };
     // 同步窗口消息可在 App 已借用时读取模式，避免尺寸切换重入
     static MINI_MODE: Cell<bool> = const { Cell::new(false) };
+    static MINI_HORIZONTAL_ACTIVE: Cell<bool> = const { Cell::new(false) };
     // 消息循环重入时也能按接收瞬间的菜单和快捷键状态分派
     static POPUP_OPEN: Cell<bool> = const { Cell::new(false) };
     static EXIT_PENDING: Cell<bool> = const { Cell::new(false) };
@@ -325,21 +331,19 @@ impl Drop for DeferredEventFlush {
                 while let Some((hwnd, event, parameter)) = events.pop_front() {
                     if hwnd != self.hwnd {
                         remaining.push_back((hwnd, event, parameter));
-                    } else if valid {
-                        if PostMessageW(hwnd, APP_EVENT, event, parameter) == 0 {
-                            match event {
-                                EVENT_LAYOUT => {
-                                    // 失败通知不占住布局队列，保留失效状态供后续真实事件重试
-                                    LAYOUT_PENDING.with(|pending| pending.set(false));
-                                    MAIN_REDRAW.with(WindowRedraw::request);
-                                    notification_post_failed = true;
-                                }
-                                EVENT_REDRAW => {
-                                    MAIN_REDRAW.with(WindowRedraw::finish_notification);
-                                    notification_post_failed = true;
-                                }
-                                _ => {}
+                    } else if valid && PostMessageW(hwnd, APP_EVENT, event, parameter) == 0 {
+                        match event {
+                            EVENT_LAYOUT => {
+                                // 失败通知不占住布局队列，保留失效状态供后续真实事件重试
+                                LAYOUT_PENDING.with(|pending| pending.set(false));
+                                MAIN_REDRAW.with(WindowRedraw::request);
+                                notification_post_failed = true;
                             }
+                            EVENT_REDRAW => {
+                                MAIN_REDRAW.with(WindowRedraw::finish_notification);
+                                notification_post_failed = true;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -430,75 +434,150 @@ fn main_footer_bounds(client: RECT, dpi: u32) -> [(i32, [i32; 4]); 5] {
     ]
 }
 
-fn mini_footer_action_visible(client: RECT, dpi: u32) -> bool {
-    client.right - client.left >= 2 * pixel(MINI_ACTION_BUTTON_SIZE, dpi) + 3 * pixel(4, dpi)
-}
+const HORIZONTAL_MINI_LIST_SPACE: i32 = 96;
 
-fn mini_footer_slider_visible(client: RECT, dpi: u32) -> bool {
-    client.right - client.left
-        >= pixel(SELF_SLIDER_WIDTH, dpi)
-            + 2 * pixel(MINI_ACTION_BUTTON_SIZE, dpi)
-            + 4 * pixel(4, dpi)
-}
-
-fn mini_footer_bounds(client: RECT, dpi: u32, detail: bool) -> [(i32, [i32; 4]); 4] {
-    let button_side = pixel(MINI_ACTION_BUTTON_SIZE, dpi);
+fn mini_action_stage(width: i32, dpi: u32, horizontal: bool) -> u8 {
     let gap = pixel(4, dpi);
-    let bottom = client.bottom - gap;
+    let side = pixel(MINI_ACTION_BUTTON_SIZE, dpi);
+    let available = if horizontal {
+        width - pixel(PICKER_BUTTON_SIZE, dpi) - pixel(HORIZONTAL_MINI_LIST_SPACE, dpi) - 2 * gap
+    } else {
+        width
+    };
+    if available >= 3 * side + pixel(SELF_SLIDER_WIDTH, dpi) + 5 * gap {
+        3
+    } else if available >= 3 * side + 4 * gap {
+        2
+    } else if available >= 2 * side + 3 * gap {
+        1
+    } else {
+        0
+    }
+}
+
+// 列表操作依次为展开、交换、置顶和自身透明度
+fn mini_list_action_bounds(client: RECT, dpi: u32, horizontal: bool, stage: u8) -> [[i32; 4]; 4] {
     let width = client.right - client.left;
-    if detail {
-        // 调节页底部始终只保留居中的返回按钮
+    let side = pixel(MINI_ACTION_BUTTON_SIZE, dpi);
+    let gap = pixel(4, dpi);
+    let y = if horizontal {
+        client.top + (client.bottom - client.top - side) / 2
+    } else {
+        client.bottom - gap - side
+    };
+    let button = |x| [x, y, side, side];
+    let step = side + gap;
+    if stage == 3 {
+        let slider_width = pixel(SELF_SLIDER_WIDTH, dpi);
+        let slider_left = client.right - gap - slider_width;
+        let pin_left = slider_left - step;
+        let expand_left = if horizontal {
+            pin_left - 2 * step
+        } else {
+            client.left + gap
+        };
         return [
-            (
-                ID_MINI_BACK,
-                [
-                    client.left + (width - button_side) / 2,
-                    bottom - button_side,
-                    button_side,
-                    button_side,
-                ],
-            ),
-            (ID_MINI_MODE, [0, 0, 0, 0]),
-            (ID_TOPMOST, [0, 0, 0, 0]),
-            (ID_SELF_SLIDER, [0, 0, 0, 0]),
+            button(expand_left),
+            button(expand_left + step),
+            button(pin_left),
+            [slider_left, y, slider_width, side],
         ];
     }
-    let show_action = mini_footer_action_visible(client, dpi);
-    let show_slider = mini_footer_slider_visible(client, dpi);
-    let slider_width = pixel(SELF_SLIDER_WIDTH, dpi);
-    let slider_left = client.right - gap - slider_width;
-    let button_top = bottom - button_side;
-    let (button_left, topmost_left) = if show_slider {
-        (client.left + gap, slider_left - gap - button_side)
-    } else if show_action {
-        let left = client.left + (width - 2 * button_side - gap) / 2;
-        (left, left + button_side + gap)
+    let group_width = side + i32::from(stage) * step;
+    let group_left = if horizontal {
+        client.right - gap - group_width
     } else {
-        // 最窄模式只保留居中的置顶按钮
-        let left = client.left + (width - button_side) / 2;
-        (left, left)
+        client.left + (width - group_width) / 2
     };
-    let button = if show_action {
-        [button_left, button_top, button_side, button_side]
-    } else {
-        [0, 0, 0, 0]
-    };
+    let pin = group_left + group_width - side;
     [
-        (ID_MINI_BACK, [0, 0, 0, 0]),
-        (ID_MINI_MODE, button),
-        (
-            ID_TOPMOST,
-            [topmost_left, button_top, button_side, button_side],
-        ),
-        (
-            ID_SELF_SLIDER,
-            if show_slider {
-                [slider_left, button_top, slider_width, button_side]
-            } else {
-                // 隐藏滑块不保留覆盖底部按钮的绘制区域
-                [0, 0, 0, 0]
-            },
-        ),
+        if stage >= 2 {
+            button(pin - 2 * step)
+        } else {
+            [0; 4]
+        },
+        if stage >= 1 {
+            button(pin - step)
+        } else {
+            [0; 4]
+        },
+        button(pin),
+        [0; 4],
+    ]
+}
+
+fn horizontal_mini_bounds(
+    client: RECT,
+    dpi: u32,
+    show_title: bool,
+    detail: bool,
+) -> [(i32, [i32; 4]); 10] {
+    let gap = pixel(4, dpi);
+    let side = pixel(MINI_ACTION_BUTTON_SIZE, dpi);
+    let picker = pixel(PICKER_BUTTON_SIZE, dpi);
+    let height = client.bottom - client.top;
+    let centered = |h| client.top + (height - h) / 2;
+    let left = client.left + gap;
+    let right = client.right - gap;
+    let stage = mini_action_stage(client.right - client.left, dpi, true);
+    let [mode, mut orientation, pin, own] = if detail {
+        [[0; 4]; 4]
+    } else {
+        mini_list_action_bounds(client, dpi, true, stage)
+    };
+    let mut pick = [0; 4];
+    let mut list = [0; 4];
+    let mut open = [0; 4];
+    let mut title = [0; 4];
+    let mut slider = [0; 4];
+    let mut back = [0; 4];
+    if detail {
+        open = [left, centered(side), side, side];
+        back = [right - side, centered(side), side, side];
+        let mut content_left = left + side + gap;
+        if stage >= 1 {
+            orientation = [content_left, centered(side), side, side];
+            content_left += side + gap;
+        }
+        let content_width = (back[0] - gap - content_left).max(0);
+        let title_height = if show_title { pixel(18, dpi) } else { 0 };
+        let slider_height = pixel(32, dpi);
+        let top = centered(title_height + slider_height);
+        if show_title {
+            title = [content_left, top, content_width, title_height];
+        }
+        slider = [
+            content_left,
+            top + title_height,
+            content_width,
+            slider_height,
+        ];
+    } else {
+        pick = [left, centered(picker), picker, picker];
+        let list_left = left + picker + gap;
+        let group_left = match stage {
+            0 => pin[0],
+            1 => orientation[0],
+            _ => mode[0],
+        };
+        list = [
+            list_left,
+            client.top + gap,
+            (group_left - gap - list_left).max(0),
+            (height - 2 * gap).max(0),
+        ];
+    }
+    [
+        (ID_PICK, pick),
+        (ID_MINI_LIST, list),
+        (ID_MINI_MODE, mode),
+        (ID_TOPMOST, pin),
+        (ID_SELF_SLIDER, own),
+        (ID_MINI_OPEN, open),
+        (ID_MINI_TITLE, title),
+        (ID_SLIDER, slider),
+        (ID_MINI_BACK, back),
+        (ID_MINI_ORIENTATION, orientation),
     ]
 }
 
@@ -521,7 +600,36 @@ unsafe fn list_header_height(hwnd: HWND, dpi: u32) -> i32 {
     pixel(DEFAULT_HEADER_HEIGHT, dpi)
 }
 
+pub(crate) fn mini_horizontal_active() -> bool {
+    MINI_HORIZONTAL_ACTIVE.with(Cell::get)
+}
+
+fn set_window_mode_flags(mini: bool, horizontal: bool) {
+    MINI_MODE.with(|mode| mode.set(mini));
+    MINI_HORIZONTAL_ACTIVE.with(|active| active.set(mini && horizontal));
+}
+
+unsafe fn default_window_bounds(mini: bool, horizontal: bool, dpi: u32) -> RECT {
+    let (width, height) = if !mini {
+        (WIDTH, HEIGHT)
+    } else if horizontal {
+        (MINI_HORIZONTAL_WIDTH, MINI_HORIZONTAL_HEIGHT)
+    } else {
+        (MINI_WIDTH, MINI_HEIGHT)
+    };
+    let mut rect = RECT {
+        right: pixel(width, dpi),
+        bottom: pixel(height, dpi),
+        ..zeroed()
+    };
+    crate::container_frame::expand_client(&mut rect, dpi);
+    rect
+}
+
 unsafe fn minimum_client_height(hwnd: HWND, dpi: u32) -> i32 {
+    if mini_horizontal_active() {
+        return pixel(MINI_HORIZONTAL_MIN_HEIGHT, dpi);
+    }
     if MINI_MODE.with(Cell::get) {
         return pixel(MINI_MIN_HEIGHT, dpi);
     }
@@ -531,7 +639,9 @@ unsafe fn minimum_client_height(hwnd: HWND, dpi: u32) -> i32 {
 
 fn minimum_client_width(dpi: u32) -> i32 {
     pixel(
-        if MINI_MODE.with(Cell::get) {
+        if mini_horizontal_active() {
+            MINI_HORIZONTAL_MIN_WIDTH
+        } else if MINI_MODE.with(Cell::get) {
             MINI_MIN_WIDTH
         } else {
             MIN_WIDTH
@@ -574,6 +684,7 @@ fn control_caption(id: i32) -> Option<&'static str> {
         ID_TOPMOST => tr("置顶", "On top"),
         ID_SHOW_WINDOW_NAME => tr("显示名称", "Show name"),
         ID_MINI_MODE => tr("迷你模式", "Mini mode"),
+        ID_SLIDER => tr("透明度（向右增加）", "Transparency (right to increase)"),
         ID_MINI_SLIDER => tr("透明度（上拉增加）", "Transparency (up to increase)"),
         ID_SELF_SLIDER => tr("Trans 自身透明度", "Trans window transparency"),
         ID_MINI_BACK => tr("返回项目列表", "Back to windows"),
@@ -669,12 +780,6 @@ unsafe fn draw_chrome(hwnd: HWND, dc: HDC, rect: &RECT) {
         );
     }
     RestoreDC(dc, saved);
-}
-
-fn same_window(left: &WindowInfo, right: &WindowInfo) -> bool {
-    left.hwnd == right.hwnd
-        && left.process_id == right.process_id
-        && left.thread_id == right.thread_id
 }
 
 unsafe fn main_window_geometry(hwnd: HWND) -> Option<WindowGeometry> {
@@ -784,23 +889,21 @@ unsafe fn main_resize_hit(hwnd: HWND, point: POINT) -> Option<LRESULT> {
     Some(hit as LRESULT)
 }
 
-unsafe fn vertical_mini_geometry(
-    mut geometry: WindowGeometry,
-    dpi: u32,
-    already_vertical: bool,
-) -> WindowGeometry {
-    if !already_vertical {
-        // 旧版迷你窗口保留屏幕位置，按目标显示器缩放换成竖向默认尺寸
-        let mut bounds = RECT {
-            right: pixel(MINI_WIDTH, dpi),
-            bottom: pixel(MINI_HEIGHT, dpi),
-            ..zeroed()
-        };
-        crate::container_frame::expand_client(&mut bounds, dpi);
-        geometry.width = bounds.right - bounds.left;
-        geometry.height = bounds.bottom - bounds.top;
+fn geometry_at(position: (i32, i32), bounds: RECT) -> WindowGeometry {
+    WindowGeometry {
+        x: position.0,
+        y: position.1,
+        width: bounds.right - bounds.left,
+        height: bounds.bottom - bounds.top,
     }
-    geometry
+}
+
+fn target_slider_id() -> i32 {
+    if MINI_MODE.with(Cell::get) && !mini_horizontal_active() {
+        ID_MINI_SLIDER
+    } else {
+        ID_SLIDER
+    }
 }
 
 unsafe fn in_transparency_controls(parent: HWND, point: POINT) -> bool {
@@ -822,7 +925,7 @@ unsafe fn in_transparency_controls(parent: HWND, point: POINT) -> bool {
         }
     }
     if MINI_MODE.with(Cell::get) {
-        let slider = GetDlgItem(parent, ID_MINI_SLIDER);
+        let slider = GetDlgItem(parent, target_slider_id());
         let mut bounds: RECT = zeroed();
         if IsWindowVisible(slider) == 0 || GetWindowRect(slider, &mut bounds) == 0 {
             return false;
@@ -834,7 +937,10 @@ unsafe fn in_transparency_controls(parent: HWND, point: POINT) -> bool {
         if ScreenToClient(parent, &mut origin) == 0 {
             return false;
         }
-        let padding = pixel(4, GetDpiForWindow(parent).max(96));
+        if mini_horizontal_active() {
+            return point.x >= origin.x - padding
+                && point.x < origin.x + bounds.right - bounds.left + padding;
+        }
         return point.y >= origin.y - padding
             && point.y < origin.y + bounds.bottom - bounds.top + padding;
     }
@@ -1053,56 +1159,27 @@ unsafe fn resize_list_column(list: HWND, index: usize, requested: i32) {
 
 unsafe fn fit_list_columns(list: HWND) {
     let header = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-    if header.is_null()
-        || SendMessageW(header, HDM_GETITEMCOUNT, 0, 0) != 3
-        || crate::list_layout::is_preparing(list)
-        || LIST_COLUMNS_SIZING.with(|sizing| sizing.replace(true))
-    {
+    if header.is_null() || SendMessageW(header, HDM_GETITEMCOUNT, 0, 0) != 3 {
         return;
     }
-    // 列宽和滚动条变化会同步触发 WM_SIZE，避免重入调整
-    for _ in 0..3 {
-        let mut bounds: RECT = zeroed();
-        if GetClientRect(list, &mut bounds) == 0 {
-            break;
+    let dpi = GetDpiForWindow(list).max(96);
+    let weights = LIST_COLUMN_WEIGHTS.with(Cell::get);
+    LIST_COLUMNS_SIZING.with(|sizing| {
+        crate::list_layout::fit_columns(list, sizing, |capacity| {
+            proportional_list_columns(capacity, dpi, weights)
+        })
+    });
+}
+
+// 隐藏控件前取消它持有的鼠标捕获，避免离开页面后仍接收拖动或松开消息
+unsafe fn set_control_visible(hwnd: HWND, visible: bool) {
+    let shown = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+    if shown != visible {
+        if !visible && GetCapture() == hwnd {
+            ReleaseCapture();
         }
-        let width = bounds.right - bounds.left;
-        if width <= 0 {
-            break;
-        }
-        let capacity = crate::list_layout::column_capacity(width);
-        let widths = proportional_list_columns(
-            capacity,
-            GetDpiForWindow(list).max(96),
-            LIST_COLUMN_WEIGHTS.with(Cell::get),
-        );
-        // 先缩窄再扩宽，避免逐列更新时临时超过可用宽度
-        for shrinking in [true, false] {
-            for (index, target) in widths.iter().copied().enumerate() {
-                let current = SendMessageW(list, LVM_GETCOLUMNWIDTH, index, 0) as i32;
-                if current != target && (current > target) == shrinking {
-                    SendMessageW(list, LVM_SETCOLUMNWIDTH, index, target as isize);
-                }
-            }
-        }
-        let offset = GetScrollPos(list, SB_HORZ);
-        if offset != 0 {
-            SendMessageW(list, LVM_SCROLL, (-offset) as usize, 0);
-        }
-        if GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_HSCROLL != 0 {
-            ShowScrollBar(list, SB_HORZ, 0);
-        }
-        let mut updated: RECT = zeroed();
-        if GetClientRect(list, &mut updated) == 0 {
-            break;
-        }
-        let updated_width = updated.right - updated.left;
-        // 实际纵向滚动条显隐会改变客户区宽度，稳定后结束调整
-        if updated_width == width {
-            break;
-        }
+        ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
     }
-    LIST_COLUMNS_SIZING.with(|sizing| sizing.set(false));
 }
 
 unsafe fn set_text(hwnd: HWND, value: &str) {
@@ -1406,27 +1483,24 @@ pub fn run() -> Result<(), String> {
 
         let state = Box::new(RefCell::new(App::new()));
         let mini = state.borrow().mini_mode;
+        let horizontal = state.borrow().mini_horizontal;
         let already_vertical = state.borrow().settings.mini_vertical_layout;
-        MINI_MODE.with(|mode| mode.set(mini));
+        set_window_mode_flags(mini, horizontal);
         let dpi = GetDpiForSystem().max(96);
         let style = MAIN_STYLE;
-        let mut rect = RECT {
-            left: 0,
-            top: 0,
-            right: pixel(if mini { MINI_WIDTH } else { WIDTH }, dpi),
-            bottom: pixel(if mini { MINI_HEIGHT } else { HEIGHT }, dpi),
-        };
-        crate::container_frame::expand_client(&mut rect, dpi);
-        let saved_geometry = if mini {
-            state
-                .borrow()
-                .settings
-                .mini_window
-                .map(|saved| vertical_mini_geometry(saved, dpi, already_vertical))
-        } else {
-            state.borrow().settings.main_window
-        };
-        let geometry = saved_geometry.and_then(|saved| fit_main_window_geometry(saved, 1, 1));
+        let rect = default_window_bounds(mini, horizontal, dpi);
+        let saved_geometry = state.borrow().saved_window_geometry(mini, horizontal);
+        // 旧版迷你窗口仅沿用位置，按目标显示器的 DPI 生成默认尺寸
+        let use_default_size =
+            saved_geometry.is_none() || (mini && !horizontal && !already_vertical);
+        let geometry = saved_geometry.and_then(|saved| {
+            let initial = if use_default_size {
+                geometry_at((saved.x, saved.y), rect)
+            } else {
+                saved
+            };
+            fit_main_window_geometry(initial, 1, 1)
+        });
         // 自绘边框使用窗口 DC，各控件通过自己的缓冲提交画面
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
@@ -1478,11 +1552,14 @@ pub fn run() -> Result<(), String> {
                 )
             ));
         }
-        if let Some(saved) = geometry {
+        if let Some(saved) = saved_geometry.or_else(|| main_window_geometry(hwnd)) {
             // 创建在目标显示器后按其实际 DPI 校验最小尺寸，再显示窗口
             let dpi = GetDpiForWindow(hwnd).max(96);
-            let saved = if mini {
-                vertical_mini_geometry(saved, dpi, already_vertical)
+            let saved = if use_default_size {
+                geometry_at(
+                    (saved.x, saved.y),
+                    default_window_bounds(mini, horizontal, dpi),
+                )
             } else {
                 saved
             };
@@ -1713,6 +1790,7 @@ struct App {
     topmost_tooltip: Option<ControlTooltip>,
     mini_tooltip: Option<ControlTooltip>,
     mini_open_tooltip: Option<ControlTooltip>,
+    mini_orientation_tooltip: Option<ControlTooltip>,
     picker_overlay: Option<PickerOverlay>,
     picker_warning: Option<String>,
     privacy_names: Option<PrivacyNames>,
@@ -1724,8 +1802,10 @@ struct App {
     settings: Settings,
     last_main_window: Option<WindowGeometry>,
     last_mini_window: Option<WindowGeometry>,
+    last_mini_horizontal_window: Option<WindowGeometry>,
     mini_geometry_vertical: bool,
     mini_mode: bool,
+    mini_horizontal: bool,
     mini_detail: Option<(WindowInfo, usize)>,
     pending_mini_selection: Option<(WindowInfo, usize)>,
     pending_mini_activation: Option<(WindowInfo, usize)>,
@@ -1776,6 +1856,7 @@ impl App {
             topmost_tooltip: None,
             mini_tooltip: None,
             mini_open_tooltip: None,
+            mini_orientation_tooltip: None,
             picker_overlay: None,
             picker_warning: None,
             privacy_names: None,
@@ -1786,8 +1867,10 @@ impl App {
             pending_error: None,
             last_main_window: settings.main_window,
             last_mini_window: settings.mini_window,
+            last_mini_horizontal_window: settings.mini_horizontal_window,
             mini_geometry_vertical: settings.mini_vertical_layout,
             mini_mode: settings.mini_mode,
+            mini_horizontal: settings.mini_horizontal,
             mini_detail: None,
             pending_mini_selection: None,
             pending_mini_activation: None,
@@ -2010,6 +2093,12 @@ impl App {
         )?;
         self.add("BUTTON", "", ID_MINI_BACK, WS_TABSTOP | BS_OWNERDRAW as u32)?;
         self.add("BUTTON", "", ID_MINI_OPEN, WS_TABSTOP | BS_OWNERDRAW as u32)?;
+        self.add(
+            "BUTTON",
+            "",
+            ID_MINI_ORIENTATION,
+            WS_TABSTOP | BS_OWNERDRAW as u32,
+        )?;
         self.add(
             "STATIC",
             "",
@@ -2325,6 +2414,11 @@ impl App {
             self.control(ID_MINI_OPEN),
             tr("打开该应用窗口", "Open this app window"),
         );
+        self.mini_orientation_tooltip = ControlTooltip::new(
+            hwnd,
+            self.control(ID_MINI_ORIENTATION),
+            self.mini_orientation_caption(),
+        );
         SendMessageW(self.control(ID_SLIDER), TBM_SETRANGEMIN, 0, 0);
         SendMessageW(self.control(ID_SLIDER), TBM_SETRANGEMAX, 1, 100);
         SendMessageW(self.control(ID_SLIDER), TBM_SETPAGESIZE, 0, 5);
@@ -2486,6 +2580,7 @@ impl App {
                 self.topmost_tooltip.as_ref(),
                 self.mini_tooltip.as_ref(),
                 self.mini_open_tooltip.as_ref(),
+                self.mini_orientation_tooltip.as_ref(),
             ]
             .into_iter()
             .flatten()
@@ -2706,11 +2801,11 @@ impl App {
         let hotkey_label_width = if english { 78 } else { 56 };
         let hotkey_input_left = hotkey_label_width + 18;
         let hotkey_enabled_width = if english { 88 } else { 64 };
-        let preset_save_width = 52;
-        let preset_save_left = body_width - preset_save_width;
+        let save_width = 52;
+        let save_left = body_width - save_width;
         // 按钮边框向内绘制，启用文字按实际可见边缘对齐并统一使用物理像素
         let settings_action_right =
-            pixel(preset_save_left, dpi) + pixel(preset_save_width, dpi) - pixel(1, dpi) - 1;
+            pixel(save_left, dpi) + pixel(save_width, dpi) - pixel(1, dpi) - 1;
         let mut positions = vec![
             (ID_BASIC_TITLE, 0, 8, body_width, 20),
             (ID_LANGUAGE_LABEL, 12, 54, 64, 20),
@@ -2731,10 +2826,10 @@ impl App {
                 ID_HOTKEY_INPUT,
                 hotkey_input_left,
                 296,
-                body_width - hotkey_input_left - 70,
+                save_left - 8 - hotkey_input_left,
                 32,
             ),
-            (ID_HOTKEY_SAVE, body_width - 62, 296, 50, 32),
+            (ID_HOTKEY_SAVE, save_left, 296, save_width, 32),
             (
                 ID_HOTKEY_ENABLED,
                 body_width - hotkey_enabled_width,
@@ -2743,13 +2838,7 @@ impl App {
                 24,
             ),
             (ID_PRESETS_TITLE, 0, 356, body_width - 88, 20),
-            (
-                ID_PRESETS_SAVE,
-                preset_save_left,
-                350,
-                preset_save_width,
-                28,
-            ),
+            (ID_PRESETS_SAVE, save_left, 350, save_width, 28),
             (ID_VERSION_TITLE, 0, 478, body_width, 20),
             (ID_VERSION_LABEL, 12, 514, about_value_left - 16, 20),
             (
@@ -2864,48 +2953,56 @@ impl App {
         }
         let mut bounds: RECT = zeroed();
         let dpi = GetDpiForWindow(self.hwnd).max(96);
+        let min_height = if mini_horizontal_active() {
+            64
+        } else {
+            MINI_DETAIL_TITLE_MIN_HEIGHT
+        };
         GetClientRect(self.hwnd, &mut bounds) != 0
-            && bounds.bottom - bounds.top >= pixel(MINI_DETAIL_TITLE_MIN_HEIGHT, dpi)
+            && bounds.bottom - bounds.top >= pixel(min_height, dpi)
             && bounds.right - bounds.left >= pixel(MINI_DETAIL_TITLE_MIN_WIDTH, dpi)
     }
 
-    unsafe fn mini_footer_action_visible(&self) -> bool {
+    unsafe fn current_mini_action_stage(&self) -> u8 {
         let mut bounds: RECT = zeroed();
-        GetClientRect(self.hwnd, &mut bounds) != 0
-            && mini_footer_action_visible(bounds, GetDpiForWindow(self.hwnd).max(96))
+        if GetClientRect(self.hwnd, &mut bounds) == 0 {
+            return 0;
+        }
+        mini_action_stage(
+            bounds.right - bounds.left,
+            GetDpiForWindow(self.hwnd).max(96),
+            self.mini_horizontal,
+        )
     }
 
     unsafe fn mini_mode_button_visible(&self) -> bool {
         !self.settings_page
             && (!self.mini_mode
-                || (self.mini_detail.is_none() && self.mini_footer_action_visible()))
+                || (self.mini_detail.is_none() && self.current_mini_action_stage() >= 2))
     }
 
     unsafe fn update_mini_action_visibility(&self) {
         if !self.mini_mode {
             return;
         }
-        let fits = self.mini_footer_action_visible();
+        let stage = self.current_mini_action_stage();
         let detail = self.mini_detail.is_some();
         let mut restore_focus = false;
         for (id, visible) in [
-            (ID_MINI_MODE, fits && !detail),
+            (ID_MINI_MODE, stage >= 2 && !detail),
+            (ID_MINI_ORIENTATION, stage >= 1),
             (ID_MINI_BACK, detail),
             (ID_TOPMOST, !detail),
         ] {
             let control = self.control(id);
-            if !visible {
-                restore_focus |= GetFocus() == control;
-                if GetCapture() == control {
-                    ReleaseCapture();
-                }
-            }
-            if (GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
-                ShowWindow(control, if visible { SW_SHOW } else { SW_HIDE });
-            }
+            restore_focus |= !visible && GetFocus() == control;
+            set_control_visible(control, visible);
         }
         if let Some(tooltip) = &self.mini_tooltip {
-            tooltip.set_active(self.mini_mode_button_visible() && !self.picking);
+            tooltip.set_active(stage >= 2 && !detail && !self.picking);
+        }
+        if let Some(tooltip) = &self.mini_orientation_tooltip {
+            tooltip.set_active(stage >= 1 && !self.picking);
         }
         if restore_focus && main_window_active(self.hwnd) {
             SetFocus(self.control(if detail { ID_MINI_BACK } else { ID_TOPMOST }));
@@ -2919,12 +3016,7 @@ impl App {
         if !self.mini_mode {
             return true;
         }
-        if self.mini_detail.is_some() {
-            return false;
-        }
-        let mut bounds: RECT = zeroed();
-        GetClientRect(self.hwnd, &mut bounds) != 0
-            && mini_footer_slider_visible(bounds, GetDpiForWindow(self.hwnd).max(96))
+        self.mini_detail.is_none() && self.current_mini_action_stage() >= 3
     }
 
     unsafe fn update_self_slider_visibility(&self) {
@@ -2937,9 +3029,7 @@ impl App {
             ReleaseCapture();
             post(self.hwnd, EVENT_SELF_SLIDER, percent | 0x100);
         }
-        if (GetWindowLongPtrW(slider, GWL_STYLE) as u32 & WS_VISIBLE != 0) != visible {
-            ShowWindow(slider, if visible { SW_SHOW } else { SW_HIDE });
-        }
+        set_control_visible(slider, visible);
         if !visible
             && focused
             && self.mini_mode
@@ -2950,84 +3040,100 @@ impl App {
         }
     }
 
-    unsafe fn layout_mini(&mut self, rect: RECT, dpi: u32) {
-        let width = (rect.right * 96 / dpi as i32).max(MINI_MIN_WIDTH);
-        let show_title = self.mini_detail_title_visible();
-        let title = self.control(ID_MINI_TITLE);
-        if (GetWindowLongPtrW(title, GWL_STYLE) as u32 & WS_VISIBLE != 0) != show_title {
-            ShowWindow(title, if show_title { SW_SHOW } else { SW_HIDE });
+    fn vertical_mini_bounds(
+        rect: RECT,
+        dpi: u32,
+        show_title: bool,
+        detail: bool,
+    ) -> [(i32, [i32; 4]); 10] {
+        let width = rect.right - rect.left;
+        let gap = pixel(4, dpi);
+        let side = pixel(MINI_ACTION_BUTTON_SIZE, dpi);
+        let centered = |w| rect.left + (width - w) / 2;
+        let top = rect.top + gap;
+        let stage = mini_action_stage(width, dpi, false);
+        let footer_top = rect.bottom - gap - side;
+        let [mode, mut orientation, pin, own] = if detail {
+            [[0; 4]; 4]
+        } else {
+            mini_list_action_bounds(rect, dpi, false, stage)
+        };
+        let mut pick = [0; 4];
+        let mut list = [0; 4];
+        let mut open = [0; 4];
+        let mut title = [0; 4];
+        let mut slider = [0; 4];
+        let mut back = [0; 4];
+        if detail {
+            let open_left = if stage == 0 {
+                centered(side)
+            } else {
+                centered(2 * side + gap)
+            };
+            open = [open_left, top, side, side];
+            if stage >= 1 {
+                orientation = [open_left + side + gap, top, side, side];
+            }
+            let mut slider_top = top + side;
+            if show_title {
+                title = [
+                    rect.left + gap,
+                    slider_top + gap,
+                    width - 2 * gap,
+                    pixel(18, dpi),
+                ];
+                slider_top = title[1] + title[3];
+            }
+            let slider_width = pixel(32, dpi);
+            slider = [
+                centered(slider_width),
+                slider_top,
+                slider_width,
+                (footer_top - slider_top).max(0),
+            ];
+            back = [centered(side), footer_top, side, side];
+        } else {
+            let picker = pixel(PICKER_BUTTON_SIZE, dpi);
+            pick = [centered(picker), top, picker, picker];
+            let list_top = top + picker + gap;
+            list = [
+                rect.left + gap,
+                list_top,
+                (width - 2 * gap).max(0),
+                (footer_top - gap - list_top).max(0),
+            ];
         }
-        let top_button_size = if self.mini_detail.is_some() {
-            MINI_ACTION_BUTTON_SIZE
-        } else {
-            PICKER_BUTTON_SIZE
-        };
-        let content_y = 4 + top_button_size + 4;
-        let footer_bounds = mini_footer_bounds(rect, dpi, self.mini_detail.is_some());
-        let footer_top = footer_bounds
-            .iter()
-            .filter(|(_, bounds)| bounds[3] > 0)
-            .map(|(_, bounds)| bounds[1])
-            .min()
-            .unwrap_or(rect.bottom);
-        let list_top = pixel(content_y, dpi);
-        let list_bounds = [
-            rect.left + pixel(4, dpi),
-            list_top,
-            (rect.right - rect.left - 2 * pixel(4, dpi)).max(0),
-            (footer_top - pixel(4, dpi) - list_top).max(0),
-        ];
-        // 按相邻控件的实际边缘延长滑块，避免 DPI 分别取整造成重叠
-        let slider_top = if show_title {
-            pixel(content_y, dpi) + pixel(18, dpi)
-        } else {
-            pixel(4, dpi) + pixel(top_button_size, dpi)
-        };
-        let slider_width = pixel(32, dpi);
-        let slider_bounds = [
-            rect.left + (rect.right - rect.left - slider_width) / 2,
-            slider_top,
-            slider_width,
-            (footer_top - slider_top).max(0),
-        ];
+        [
+            (ID_PICK, pick),
+            (ID_MINI_LIST, list),
+            (ID_MINI_MODE, mode),
+            (ID_TOPMOST, pin),
+            (ID_SELF_SLIDER, own),
+            (ID_MINI_OPEN, open),
+            (ID_MINI_TITLE, title),
+            (ID_MINI_SLIDER, slider),
+            (ID_MINI_BACK, back),
+            (ID_MINI_ORIENTATION, orientation),
+        ]
+    }
+
+    unsafe fn layout_mini(&mut self, rect: RECT, dpi: u32) {
+        let show_title = self.mini_detail_title_visible();
+        set_control_visible(self.control(ID_MINI_TITLE), show_title);
         self.update_mini_action_visibility();
         self.update_self_slider_visibility();
-        let positions: Vec<_> = [
-            (
-                ID_PICK,
-                (width - PICKER_BUTTON_SIZE) / 2,
-                4,
-                PICKER_BUTTON_SIZE,
-                PICKER_BUTTON_SIZE,
-            ),
-            (
-                ID_MINI_OPEN,
-                (width - MINI_ACTION_BUTTON_SIZE) / 2,
-                4,
-                MINI_ACTION_BUTTON_SIZE,
-                MINI_ACTION_BUTTON_SIZE,
-            ),
-            (ID_MINI_TITLE, 4, content_y, width - 8, 18),
-        ]
-        .into_iter()
-        .map(|(id, x, y, width, height)| {
-            (
-                id,
-                [
-                    pixel(x, dpi),
-                    pixel(y, dpi),
-                    pixel(width, dpi),
-                    pixel(height, dpi),
-                ],
-            )
-        })
-        .chain([(ID_MINI_LIST, list_bounds), (ID_MINI_SLIDER, slider_bounds)])
-        .chain(footer_bounds)
-        .filter_map(|(id, bounds)| {
-            let control = self.controls.iter().find(|control| control.id == id)?;
-            (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
-        })
-        .collect();
+        let bounds = if mini_horizontal_active() {
+            horizontal_mini_bounds(rect, dpi, show_title, self.mini_detail.is_some())
+        } else {
+            Self::vertical_mini_bounds(rect, dpi, show_title, self.mini_detail.is_some())
+        };
+        let positions: Vec<_> = bounds
+            .into_iter()
+            .filter_map(|(id, bounds)| {
+                let control = self.controls.iter().find(|control| control.id == id)?;
+                (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
+            })
+            .collect();
         if position_controls(&positions) {
             for (hwnd, bounds) in positions {
                 if let Some(control) = self
@@ -3052,10 +3158,21 @@ impl App {
     }
 
     unsafe fn set_mini_mode(&mut self, mini: bool) -> bool {
-        if self.mini_mode == mini {
+        self.switch_window_layout(mini, self.mini_horizontal)
+    }
+
+    unsafe fn switch_window_layout(&mut self, mini: bool, horizontal: bool) -> bool {
+        let previous_mini = self.mini_mode;
+        let previous_horizontal = self.mini_horizontal;
+        if previous_mini == mini && previous_horizontal == horizontal {
             return true;
         }
         self.cancel_picker();
+        let capture = GetCapture();
+        if capture == self.control(ID_SLIDER) || capture == self.control(ID_MINI_SLIDER) {
+            ReleaseCapture();
+        }
+        next_interaction();
         MAIN_FRAME.with(|frame| frame.cancel_interaction(self.hwnd));
         MINI_FRAME.with(|frame| frame.cancel_interaction(self.hwnd));
         invalidate_window_search();
@@ -3065,32 +3182,19 @@ impl App {
         self.remember_main_window_geometry();
         let current = main_window_geometry(self.hwnd);
         let dpi = GetDpiForWindow(self.hwnd).max(96);
-        let mut bounds = RECT {
-            right: pixel(if mini { MINI_WIDTH } else { WIDTH }, dpi),
-            bottom: pixel(if mini { MINI_HEIGHT } else { HEIGHT }, dpi),
-            ..zeroed()
-        };
-        crate::container_frame::expand_client(&mut bounds, dpi);
-        let saved = if mini {
-            self.last_mini_window
-        } else {
-            self.last_main_window
-        };
-        let target = saved.unwrap_or(WindowGeometry {
-            x: current.map_or(0, |geometry| geometry.x),
-            y: current.map_or(0, |geometry| geometry.y),
-            width: bounds.right - bounds.left,
-            height: bounds.bottom - bounds.top,
-        });
-        let target = if mini {
-            vertical_mini_geometry(target, dpi, self.mini_geometry_vertical)
-        } else {
-            target
+        let saved = self.saved_window_geometry(mini, horizontal);
+        let migrated = mini && !horizontal && !self.mini_geometry_vertical;
+        let position = saved.or(current).map_or((0, 0), |g| (g.x, g.y));
+        let target_at = |dpi| {
+            saved.filter(|_| !migrated).unwrap_or_else(|| {
+                geometry_at(position, default_window_bounds(mini, horizontal, dpi))
+            })
         };
         // 先切换尺寸约束快照，SetWindowPos 同步回调不能借用 App
         self.mini_mode = mini;
-        MINI_MODE.with(|mode| mode.set(mini));
-        let moved = fit_main_window_geometry(target, 1, 1).is_some_and(|initial| {
+        self.mini_horizontal = horizontal;
+        set_window_mode_flags(mini, horizontal);
+        let moved = fit_main_window_geometry(target_at(dpi), 1, 1).is_some_and(|initial| {
             if SetWindowPos(
                 self.hwnd,
                 null_mut(),
@@ -3105,11 +3209,6 @@ impl App {
             }
             // 到达目标显示器后再按实际 DPI 恢复原始快照，避免跨屏反复放大
             let target_dpi = GetDpiForWindow(self.hwnd).max(96);
-            let target = if mini {
-                vertical_mini_geometry(target, target_dpi, self.mini_geometry_vertical)
-            } else {
-                target
-            };
             let mut minimum = RECT {
                 right: minimum_client_width(target_dpi),
                 bottom: minimum_client_height(self.hwnd, target_dpi),
@@ -3117,7 +3216,7 @@ impl App {
             };
             crate::container_frame::expand_client(&mut minimum, target_dpi);
             let Some(fitted) = fit_main_window_geometry(
-                target,
+                target_at(target_dpi),
                 minimum.right - minimum.left,
                 minimum.bottom - minimum.top,
             ) else {
@@ -3136,8 +3235,9 @@ impl App {
         if !moved {
             MAIN_FRAME.with(|frame| frame.cancel_interaction(self.hwnd));
             MINI_FRAME.with(|frame| frame.cancel_interaction(self.hwnd));
-            self.mini_mode = !mini;
-            MINI_MODE.with(|mode| mode.set(!mini));
+            self.mini_mode = previous_mini;
+            self.mini_horizontal = previous_horizontal;
+            set_window_mode_flags(previous_mini, previous_horizontal);
             if let Some(current) = current {
                 SetWindowPos(
                     self.hwnd,
@@ -3159,7 +3259,9 @@ impl App {
         }
         self.settings_page = false;
         set_button_selected(self.control(ID_SETTINGS), false);
-        self.mini_detail = None;
+        if !previous_mini || !mini {
+            self.mini_detail = None;
+        }
         self.pending_mini_selection = None;
         self.pending_mini_activation = None;
         self.window_query.clear();
@@ -3170,15 +3272,29 @@ impl App {
         self.refresh_changed_list(false);
         self.update_mini_view();
         self.update_enabled();
-        SetFocus(self.control(if self.mini_mode_button_visible() {
-            ID_MINI_MODE
-        } else {
-            ID_TOPMOST
-        }));
+        SetFocus(self.control(
+            if previous_mini && mini && self.current_mini_action_stage() >= 1 {
+                ID_MINI_ORIENTATION
+            } else if mini && self.mini_detail.is_some() {
+                self.mini_focus_control()
+            } else if self.mini_mode_button_visible() {
+                ID_MINI_MODE
+            } else {
+                ID_TOPMOST
+            },
+        ));
         if let Err(error) = self.save_current_settings() {
             self.report_error(&error);
         }
         true
+    }
+
+    fn mini_orientation_caption(&self) -> &'static str {
+        if self.mini_horizontal {
+            tr("切换为竖版", "Switch to vertical layout")
+        } else {
+            tr("切换为横版", "Switch to horizontal layout")
+        }
     }
 
     unsafe fn sync_mini_button(&mut self) {
@@ -3193,11 +3309,17 @@ impl App {
         if let Some(tooltip) = &mut self.mini_tooltip {
             tooltip.update_caption(self.hwnd, button, caption);
         }
+        let orientation = self.control(ID_MINI_ORIENTATION);
+        let caption = self.mini_orientation_caption();
+        set_text(orientation, caption);
+        if let Some(tooltip) = &mut self.mini_orientation_tooltip {
+            tooltip.update_caption(self.hwnd, orientation, caption);
+        }
     }
 
     fn mini_focus_control(&self) -> i32 {
         if self.mini_detail.is_some() {
-            ID_MINI_SLIDER
+            target_slider_id()
         } else if self.changed_windows.is_empty() {
             ID_PICK
         } else {
@@ -3250,7 +3372,7 @@ impl App {
                     .any(|row| row.token == *token && same_window(&row.window, window))
         });
         if invalid {
-            if GetCapture() == self.control(ID_MINI_SLIDER) {
+            if GetCapture() == self.control(target_slider_id()) {
                 ReleaseCapture();
             }
             self.mini_detail = None;
@@ -3273,11 +3395,6 @@ impl App {
         };
         set_text(self.control(ID_MINI_TITLE), &title);
         let focused = GetFocus();
-        if (self.mini_detail.is_some() || self.changed_windows.is_empty())
-            && GetCapture() == self.control(ID_MINI_LIST)
-        {
-            ReleaseCapture();
-        }
         self.update_page_visibility();
         self.layout();
         let hidden_focus =
@@ -3294,7 +3411,7 @@ impl App {
         next_interaction();
         self.pending_mini_selection = None;
         self.pending_mini_activation = None;
-        if GetCapture() == self.control(ID_MINI_SLIDER) {
+        if GetCapture() == self.control(target_slider_id()) {
             ReleaseCapture();
         }
         self.mini_detail = None;
@@ -3382,6 +3499,10 @@ impl App {
             (&self.refresh_tooltip, !self.mini_mode),
             (&self.mini_tooltip, self.mini_mode_button_visible()),
             (&self.mini_open_tooltip, mini_detail),
+            (
+                &self.mini_orientation_tooltip,
+                self.mini_mode && self.current_mini_action_stage() >= 1,
+            ),
         ] {
             if let Some(tooltip) = tooltip {
                 tooltip.set_active(visible && !self.settings_page && !self.picking);
@@ -3395,7 +3516,10 @@ impl App {
         for control in &self.controls {
             if control.id == ID_SELF_SLIDER
                 || (self.mini_mode
-                    && matches!(control.id, ID_MINI_MODE | ID_MINI_BACK | ID_TOPMOST))
+                    && matches!(
+                        control.id,
+                        ID_MINI_MODE | ID_MINI_ORIENTATION | ID_MINI_BACK | ID_TOPMOST
+                    ))
             {
                 continue;
             }
@@ -3404,14 +3528,15 @@ impl App {
                     ID_PICK => self.mini_detail.is_none(),
                     ID_MINI_LIST => self.mini_detail.is_none() && !self.changed_windows.is_empty(),
                     ID_MINI_TITLE => mini_title_visible,
-                    ID_MINI_SLIDER | ID_MINI_OPEN => self.mini_detail.is_some(),
+                    ID_MINI_OPEN => self.mini_detail.is_some(),
+                    ID_SLIDER => self.mini_detail.is_some() && mini_horizontal_active(),
+                    ID_MINI_SLIDER => self.mini_detail.is_some() && !mini_horizontal_active(),
                     _ => false,
                 }
             } else {
                 match control.id {
-                    ID_MINI_SLIDER | ID_MINI_LIST | ID_MINI_BACK | ID_MINI_TITLE | ID_MINI_OPEN => {
-                        false
-                    }
+                    ID_MINI_SLIDER | ID_MINI_LIST | ID_MINI_BACK | ID_MINI_TITLE | ID_MINI_OPEN
+                    | ID_MINI_ORIENTATION => false,
                     ID_TARGET => !self.settings_page && self.settings.show_window_name,
                     ID_SETTINGS => true,
                     ID_SELF_LABEL => !self.settings_page,
@@ -3427,10 +3552,7 @@ impl App {
                     _ => !self.settings_page,
                 }
             };
-            let shown = GetWindowLongPtrW(control.hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
-            if shown != visible {
-                ShowWindow(control.hwnd, if visible { SW_SHOW } else { SW_HIDE });
-            }
+            set_control_visible(control.hwnd, visible);
         }
         self.update_mini_action_visibility();
         self.update_self_slider_visibility();
@@ -3671,9 +3793,21 @@ impl App {
         Ok(())
     }
 
+    fn saved_window_geometry(&self, mini: bool, horizontal: bool) -> Option<WindowGeometry> {
+        if !mini {
+            self.last_main_window
+        } else if horizontal {
+            self.last_mini_horizontal_window
+        } else {
+            self.last_mini_window
+        }
+    }
+
     unsafe fn remember_main_window_geometry(&mut self) {
         if let Some(geometry) = main_window_geometry(self.hwnd) {
-            if self.mini_mode {
+            if self.mini_mode && self.mini_horizontal {
+                self.last_mini_horizontal_window = Some(geometry);
+            } else if self.mini_mode {
                 self.last_mini_window = Some(geometry);
                 self.mini_geometry_vertical = true;
             } else {
@@ -3687,7 +3821,9 @@ impl App {
         if self.settings.self_transparency == self.self_transparency
             && self.settings.main_window == self.last_main_window
             && self.settings.mini_window == self.last_mini_window
+            && self.settings.mini_horizontal_window == self.last_mini_horizontal_window
             && self.settings.mini_mode == self.mini_mode
+            && self.settings.mini_horizontal == self.mini_horizontal
             && self.settings.mini_vertical_layout == self.mini_geometry_vertical
         {
             return Ok(());
@@ -3696,7 +3832,9 @@ impl App {
         settings.self_transparency = self.self_transparency;
         settings.main_window = self.last_main_window;
         settings.mini_window = self.last_mini_window;
+        settings.mini_horizontal_window = self.last_mini_horizontal_window;
         settings.mini_mode = self.mini_mode;
+        settings.mini_horizontal = self.mini_horizontal;
         settings.mini_vertical_layout = self.mini_geometry_vertical;
         settings.save()?;
         self.settings = settings;
@@ -4047,19 +4185,18 @@ impl App {
         if close_to_tray {
             match self.ensure_tray() {
                 Ok(()) => {
-                    if let Some(tooltip) = &self.topmost_tooltip {
-                        tooltip.set_active(false);
-                    }
-                    if let Some(tooltip) = &self.picker_tooltip {
-                        tooltip.set_active(false);
-                    }
-                    if let Some(tooltip) = &self.refresh_tooltip {
-                        tooltip.set_active(false);
-                    }
-                    if let Some(tooltip) = &self.mini_tooltip {
-                        tooltip.set_active(false);
-                    }
-                    if let Some(tooltip) = &self.mini_open_tooltip {
+                    for tooltip in [
+                        self.topmost_tooltip.as_ref(),
+                        self.picker_tooltip.as_ref(),
+                        self.name_tooltip.as_ref(),
+                        self.refresh_tooltip.as_ref(),
+                        self.mini_tooltip.as_ref(),
+                        self.mini_open_tooltip.as_ref(),
+                        self.mini_orientation_tooltip.as_ref(),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
                         tooltip.set_active(false);
                     }
                     ShowWindow(self.hwnd, SW_HIDE);
@@ -4307,6 +4444,7 @@ impl App {
         let interactive = !self.picking && !EXIT_PENDING.get();
         for id in [
             ID_MINI_MODE,
+            ID_MINI_ORIENTATION,
             ID_MINI_LIST,
             ID_MINI_BACK,
             ID_SHOW_WINDOW_NAME,
@@ -4701,10 +4839,7 @@ impl App {
                 .map(|row| row.window.clone());
             let current = tracked
                 .or_else(|| window_control::describe_window(selected.hwnd))
-                .filter(|current| {
-                    current.process_id == selected.process_id
-                        && current.thread_id == selected.thread_id
-                });
+                .filter(|current| same_window(current, &selected));
             self.select(current, false);
         }
         self.windows = window_control::enumerate_windows();
@@ -5241,14 +5376,15 @@ impl App {
                 }
             }
             EVENT_PICK_CANCEL if parameter as usize == picker_version() => self.cancel_picker(),
-            EVENT_SLIDER => self.apply_percent(parameter.clamp(0, 100) as u8),
-            EVENT_MINI_SLIDER
-                if self.mini_mode
-                    && self.mini_detail.is_some()
+            EVENT_SLIDER | EVENT_MINI_SLIDER
+                if (event == EVENT_MINI_SLIDER) == self.mini_mode
+                    && !self.settings_page
                     && (parameter as usize >> 8) == (interaction_version() & (usize::MAX >> 8)) =>
             {
-                self.update_mini_view();
-                if self.mini_detail.is_some() {
+                if self.mini_mode {
+                    self.update_mini_view();
+                }
+                if !self.mini_mode || self.mini_detail.is_some() {
                     self.apply_percent((parameter as usize & 0xff).min(100) as u8);
                 }
             }
@@ -5259,10 +5395,22 @@ impl App {
             EVENT_COMMAND => {
                 let id = parameter as u32 & 0xffff;
                 match id as i32 {
-                    ID_MINI_MODE => {
+                    ID_MINI_MODE
+                        if self.mini_mode_button_visible()
+                            && !self.picking
+                            && (parameter as u32 >> 16) == BN_CLICKED =>
+                    {
                         self.set_mini_mode(!self.mini_mode);
                     }
                     ID_MINI_BACK => self.show_mini_list(),
+                    ID_MINI_ORIENTATION
+                        if self.mini_mode
+                            && !self.picking
+                            && self.current_mini_action_stage() >= 1
+                            && (parameter as u32 >> 16) == BN_CLICKED =>
+                    {
+                        self.switch_window_layout(true, !self.mini_horizontal);
+                    }
                     ID_SETTINGS => self.show_page(!self.settings_page),
                     ID_SETTINGS_BACK => self.show_page(false),
                     ID_CLOSE_TO_TRAY => self.set_close_to_tray(),
@@ -5331,6 +5479,7 @@ impl Drop for App {
             self.topmost_tooltip = None;
             self.mini_tooltip = None;
             self.mini_open_tooltip = None;
+            self.mini_orientation_tooltip = None;
             self.mini_list = None;
             self.settings_panel = None;
             ui_theme::set_window_badges(std::iter::empty());
@@ -5831,6 +5980,7 @@ unsafe extern "system" fn window_proc(
                     ID_SHOW_WINDOW_NAME => ButtonStyle::NameVisibility,
                     ID_TOPMOST => ButtonStyle::Topmost,
                     ID_MINI_MODE => ButtonStyle::MiniMode,
+                    ID_MINI_ORIENTATION => ButtonStyle::MiniOrientation,
                     ID_SETTINGS => ButtonStyle::Icon,
                     ID_SETTINGS_BACK | ID_MINI_BACK => ButtonStyle::Back,
                     ID_MINI_OPEN => ButtonStyle::OpenWindow,
@@ -5886,18 +6036,30 @@ unsafe extern "system" fn window_proc(
         }
         WM_HSCROLL | WM_VSCROLL if lparam != 0 => {
             let percent = SendMessageW(lparam as HWND, TBM_GETPOS, 0, 0);
-            match GetDlgCtrlID(lparam as HWND) {
-                ID_SLIDER => {
-                    post(hwnd, EVENT_SLIDER, percent);
-                    if (wparam as u32 & 0xffff) == TB_ENDTRACK {
+            let id = GetDlgCtrlID(lparam as HWND);
+            match id {
+                ID_SLIDER | ID_MINI_SLIDER if IsWindowVisible(lparam as HWND) != 0 => {
+                    let mini = MINI_MODE.with(Cell::get);
+                    if id != target_slider_id() {
+                        return 0;
+                    }
+                    let value = percent.clamp(0, 100);
+                    let value = if id == ID_MINI_SLIDER {
+                        100 - value
+                    } else {
+                        value
+                    };
+                    let parameter = (interaction_version() << 8) | value as usize;
+                    let event = if mini {
+                        EVENT_MINI_SLIDER
+                    } else {
+                        EVENT_SLIDER
+                    };
+                    post(hwnd, event, parameter as isize);
+                    if !mini && (wparam as u32 & 0xffff) == TB_ENDTRACK {
                         // 捕获期间延期的端点对齐在拖动结束后重试，已有效的布局由缓存跳过
                         queue_layout(hwnd);
                     }
-                }
-                ID_MINI_SLIDER if IsWindowVisible(lparam as HWND) != 0 => {
-                    let parameter =
-                        (interaction_version() << 8) | (100 - percent.clamp(0, 100)) as usize;
-                    post(hwnd, EVENT_MINI_SLIDER, parameter as isize);
                 }
                 ID_SELF_SLIDER if IsWindowVisible(lparam as HWND) != 0 => {
                     // 拖动时实时预览，松开或键盘调整结束后才写入配置
@@ -6352,6 +6514,166 @@ mod resize_tests {
 
     fn rect_values(rect: RECT) -> [i32; 4] {
         [rect.left, rect.top, rect.right, rect.bottom]
+    }
+
+    fn separate(a: [i32; 4], b: [i32; 4]) -> bool {
+        a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]
+    }
+
+    #[test]
+    fn hiding_a_button_releases_only_its_own_capture() {
+        struct HiddenParent(HWND);
+        impl Drop for HiddenParent {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        unsafe {
+            let create = |class: &str, style, parent| {
+                let hwnd = CreateWindowExW(
+                    WS_EX_NOACTIVATE,
+                    wide(class).as_ptr(),
+                    null(),
+                    style,
+                    0,
+                    0,
+                    24,
+                    24,
+                    parent,
+                    null_mut(),
+                    GetModuleHandleW(null()),
+                    null(),
+                );
+                assert!(!hwnd.is_null());
+                hwnd
+            };
+            let parent = HiddenParent(create("STATIC", WS_POPUP, null_mut()));
+            let owner = create("BUTTON", WS_CHILD | WS_VISIBLE, parent.0);
+            let other = create("BUTTON", WS_CHILD | WS_VISIBLE, parent.0);
+            assert_eq!(IsWindowVisible(owner), 0);
+            assert!(GetCapture().is_null());
+
+            SetCapture(owner);
+            assert_eq!(GetCapture(), owner);
+            set_control_visible(other, false);
+            assert_eq!(GetWindowLongPtrW(other, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert_eq!(GetCapture(), owner);
+            set_control_visible(owner, false);
+            assert_eq!(GetWindowLongPtrW(owner, GWL_STYLE) as u32 & WS_VISIBLE, 0);
+            assert!(GetCapture().is_null());
+        }
+    }
+
+    #[test]
+    fn mini_actions_appear_in_order_without_overlapping_the_content() {
+        for dpi in [96, 110, 120, 137, 144, 168, 192, 240] {
+            let gap = pixel(4, dpi);
+            for horizontal in [false, true] {
+                let (min_width, heights) = if horizontal {
+                    (
+                        MINI_HORIZONTAL_MIN_WIDTH,
+                        [MINI_HORIZONTAL_MIN_HEIGHT, MINI_HORIZONTAL_HEIGHT],
+                    )
+                } else {
+                    (MINI_MIN_WIDTH, [MINI_MIN_HEIGHT, MINI_HEIGHT])
+                };
+                for height in heights {
+                    let mut previous_list_width = 0;
+                    let mut previous_stage = 0;
+                    for width in pixel(min_width, dpi)..=pixel(400, dpi) {
+                        let client = RECT {
+                            left: 0,
+                            top: 0,
+                            right: width,
+                            bottom: pixel(height, dpi),
+                        };
+                        let stage = mini_action_stage(width, dpi, horizontal);
+                        if width == pixel(min_width, dpi) {
+                            assert_eq!(stage, 0);
+                        }
+                        assert!(stage >= previous_stage && stage <= previous_stage + 1);
+                        for detail in [false, true] {
+                            let show_title = detail
+                                && if horizontal {
+                                    height >= 64
+                                } else {
+                                    height >= MINI_DETAIL_TITLE_MIN_HEIGHT
+                                        && width >= pixel(MINI_DETAIL_TITLE_MIN_WIDTH, dpi)
+                                };
+                            let bounds = if horizontal {
+                                horizontal_mini_bounds(client, dpi, show_title, detail)
+                            } else {
+                                App::vertical_mini_bounds(client, dpi, show_title, detail)
+                            };
+                            for (i, (_, rect)) in bounds.iter().enumerate() {
+                                let [x, y, w, h] = *rect;
+                                assert!(
+                                    x >= 0 && y >= 0 && x + w <= width && y + h <= client.bottom
+                                );
+                                for (_, other) in &bounds[i + 1..] {
+                                    assert!(separate(*rect, *other));
+                                }
+                            }
+                            let [(_, pick), (_, list), (_, mode), (_, pin), (_, own), (_, open), (_, title), (_, slider), (_, back), (_, swap)] =
+                                bounds;
+                            for (rect, visible) in [
+                                (pick, !detail),
+                                (list, !detail),
+                                (mode, !detail && stage >= 2),
+                                (pin, !detail),
+                                (own, !detail && stage == 3),
+                                (open, detail),
+                                (title, show_title),
+                                (slider, detail),
+                                (back, detail),
+                                (swap, stage >= 1),
+                            ] {
+                                if visible {
+                                    assert!(rect[2] > 0 && rect[3] > 0);
+                                } else {
+                                    assert_eq!(rect, [0; 4]);
+                                }
+                            }
+                            if !detail {
+                                if !horizontal || stage == previous_stage {
+                                    assert!(list[2] >= previous_list_width);
+                                }
+                                previous_list_width = list[2];
+                                if stage >= 1 && (horizontal || stage < 3) {
+                                    assert_eq!(swap[0] + swap[2] + gap, pin[0]);
+                                }
+                                if stage >= 2 {
+                                    assert_eq!(mode[0] + mode[2] + gap, swap[0]);
+                                }
+                                if stage == 3 {
+                                    assert_eq!(pin[0] + pin[2] + gap, own[0]);
+                                    assert_eq!(own[0] + own[2], width - gap);
+                                }
+                                if horizontal {
+                                    let first = match stage {
+                                        0 => pin,
+                                        1 => swap,
+                                        _ => mode,
+                                    };
+                                    assert_eq!(pick[0], gap);
+                                    assert_eq!(list[0], 2 * gap + pixel(PICKER_BUTTON_SIZE, dpi));
+                                    assert_eq!(list[0] - (pick[0] + pick[2]), gap);
+                                    assert_eq!(first[0] - (list[0] + list[2]), gap);
+                                    if stage < 3 {
+                                        assert_eq!(pin[0] + pin[2], width - gap);
+                                    }
+                                } else if stage == 3 {
+                                    assert_eq!(mode[0], gap);
+                                }
+                            }
+                        }
+                        previous_stage = stage;
+                    }
+                    assert_eq!(previous_stage, 3);
+                }
+            }
+        }
     }
 
     #[test]

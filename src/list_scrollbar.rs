@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::ui_theme;
+use crate::ui_theme::{self, pixels};
 
 const SUBCLASS_ID: usize = 0x5452_534C;
 
@@ -53,10 +53,6 @@ struct PaintSignature {
     dpi: u32,
     hovered: bool,
     dragging: bool,
-}
-
-fn pixels(value: i32, dpi: u32) -> i32 {
-    ((value as i64 * dpi.max(96) as i64 + 48) / 96) as i32
 }
 
 unsafe fn geometry(hwnd: HWND) -> Option<ScrollGeometry> {
@@ -186,10 +182,7 @@ impl ScrollState {
         if !self.alive.get() || self.resetting_horizontal.replace(true) {
             return;
         }
-        let offset = GetScrollPos(hwnd, SB_HORZ);
-        if offset != 0 {
-            SendMessageW(hwnd, LVM_SCROLL, (-(offset as isize)) as usize, 0);
-        }
+        crate::list_layout::reset_horizontal_offset(hwnd);
         self.resetting_horizontal.set(false);
     }
 

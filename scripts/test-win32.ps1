@@ -59,6 +59,7 @@ public static class TransSmokeNativeV1 {
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc callback, IntPtr param);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint process);
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string windowClass, string title);
     [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
@@ -258,6 +259,68 @@ function Click-Control([int] $Id) {
     Start-Sleep -Milliseconds 120
 }
 
+function Test-HorizontalMiniActions {
+    Click-Control 133
+    $verticalMin = [TransSmokeNativeV1]::Minimum($root).MinTrackSize
+    Click-Control 138
+    $min = [TransSmokeNativeV1]::Minimum($root).MinTrackSize
+    $dpi = [TransSmokeNativeV1]::GetDpiForWindow($root)
+    $minimumWidth = [int][Math]::Floor((150 * $dpi + 48) / 96)
+    $rightMargin = $null
+    foreach ($sample in @(
+        @{width=150; ids='122'}, @{width=205; ids='138,122'},
+        @{width=260; ids='133,138,122'}, @{width=370; ids='133,138,122,132'},
+        @{width=150; ids='122'}, @{width=205; ids='138,122'}
+    )) {
+        $expectedWidth = [int][Math]::Floor(($sample.width * $dpi + 48) / 96)
+        $width = $min.X + $expectedWidth - $minimumWidth
+        if (-not [TransSmokeNativeV1]::SetWindowPos($root, [IntPtr]::Zero, 0, 0, $width, $min.Y, 0x0016)) {
+            throw 'Could not resize horizontal mini window'
+        }
+        $client = [TransSmokeNativeV1]::ClientBounds($root)
+        $expectedHeight = [int][Math]::Floor((35 * $dpi + 48) / 96)
+        $visible = @(133,138,122,132 | Where-Object { [TransSmokeNativeV1]::IsWindowVisible((Get-Control $_)) })
+        $positions = @($visible | ForEach-Object { [TransSmokeNativeV1]::Bounds((Get-Control $_)) })
+        $picker = [TransSmokeNativeV1]::Bounds((Get-Control 100))
+        $list = Get-Control 134
+        $listBounds = [TransSmokeNativeV1]::Bounds($list)
+        $leftGap = $listBounds.Left - $picker.Right
+        $rightGap = $positions[0].Left - $listBounds.Right
+        $listWidth = [TransSmokeNativeV1]::ClientBounds($list).Width
+        $columnsWidth = [TransSmokeNativeV1]::Send($list, 0x101D, 0, 0) + [TransSmokeNativeV1]::Send($list, 0x101D, 1, 0)
+        $outer = [TransSmokeNativeV1]::Bounds($root)
+        $margin = $outer.Right - $positions[-1].Right
+        if ($null -eq $rightMargin) { $rightMargin = $margin }
+        $ordered = $true
+        for ($i = 1; $i -lt $positions.Count; $i++) {
+            $ordered = $ordered -and $positions[$i-1].Right -lt $positions[$i].Left
+        }
+        Assert-Smoke ($client.Width -eq $expectedWidth -and $client.Height -eq $expectedHeight -and
+            ($visible -join ',') -eq $sample.ids -and $ordered -and $margin -eq $rightMargin -and
+            $margin -ge 0 -and $margin -le (8 * $dpi / 96) -and
+            $leftGap -eq [int][Math]::Floor((4 * $dpi + 48) / 96) -and $rightGap -eq $leftGap -and
+            $columnsWidth -eq ($listWidth - 1)) "horizontal_mini_at_$($sample.width)_dip" @{
+            dpi=$dpi; clientWidth=$client.Width; clientHeight=$client.Height; visible=$visible; rightMargin=$margin; bounds=$positions
+            leftListGap=$leftGap; rightListGap=$rightGap; listClientWidth=$listWidth; columnsWidth=$columnsWidth
+        }
+    }
+    Click-Control 138
+    $restored = [TransSmokeNativeV1]::Minimum($root).MinTrackSize
+    Assert-Smoke ($verticalMin.X -eq $restored.X -and $verticalMin.Y -eq $restored.Y -and $restored.X -lt $min.X -and $restored.Y -gt $min.Y) 'vertical_mini_restored_after_switch'
+    $before = [TransSmokeNativeV1]::Bounds($root)
+    if (-not [TransSmokeNativeV1]::SetWindowPos($root, [IntPtr]::Zero, 0, 0, $restored.X, $restored.Y, 0x0016)) {
+        throw 'Could not resize vertical mini window'
+    }
+    $client = [TransSmokeNativeV1]::ClientBounds($root)
+    $dpi = [TransSmokeNativeV1]::GetDpiForWindow($root)
+    Assert-Smoke ($client.Width -eq [int][Math]::Floor((35 * $dpi + 48) / 96) -and
+        $client.Height -eq [int][Math]::Floor((150 * $dpi + 48) / 96)) 'vertical_mini_minimum_client_size'
+    if (-not [TransSmokeNativeV1]::SetWindowPos($root, [IntPtr]::Zero, 0, 0, $before.Width, $before.Height, 0x0016)) {
+        throw 'Could not restore vertical mini window size'
+    }
+    Click-Control 133
+}
+
 function Select-Language([int] $Index, [switch] $Async) {
     if ($Index -notin @(0, 1)) { throw "Unknown language index: $Index" }
     $combo = Get-Control 153
@@ -314,6 +377,15 @@ function Start-TestApplication {
         $root -ne [IntPtr]::Zero
     } 'Trans main window'
     Assert-Smoke (-not $testProcess.HasExited) 'isolated_application_started' @{ processId = $testProcess.Id; profile = $profilePath }
+    if ([TransSmokeNativeV1]::FindWindow('Shell_TrayWnd', $null) -eq [IntPtr]::Zero) {
+        # 独立桌面没有系统托盘，先确认并关闭预期提示，避免误认成后续保存失败的弹窗
+        Wait-Smoke { [TransSmokeNativeV1]::FindDialog($testProcess.Id) -ne [IntPtr]::Zero } 'missing system tray notice'
+        $notice = [TransSmokeNativeV1]::FindDialog($testProcess.Id)
+        $text = [string]::Join("`n", [TransSmokeNativeV1]::ChildTexts($notice))
+        Assert-Smoke (($text -match '无法添加托盘图标|Cannot add the tray icon') -and [TransSmokeNativeV1]::GetParent($notice) -eq $root) 'missing_system_tray_keeps_root_visible' $text
+        [void][TransSmokeNativeV1]::PostMessage($notice, 0x0010, [UIntPtr]::Zero, [IntPtr]::Zero)
+        Wait-Smoke { [TransSmokeNativeV1]::FindDialog($testProcess.Id) -eq [IntPtr]::Zero } 'dismiss missing system tray notice'
+    }
 }
 
 function Stop-TestApplication {
@@ -343,6 +415,7 @@ try {
     Assert-Smoke ((Get-Caption 121) -eq '恢复全部') 'main_restore_caption_chinese'
     $minimumMain = [TransSmokeNativeV1]::Minimum($root)
     Save-Screenshot '01-main-chinese'
+    Test-HorizontalMiniActions
     Click-Control 130
     Assert-Smoke ((Get-Caption 140) -eq '设置') 'settings_caption_chinese'
     $minimumSettings = [TransSmokeNativeV1]::Minimum($root)

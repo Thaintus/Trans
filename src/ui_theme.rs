@@ -194,6 +194,7 @@ pub enum ButtonStyle {
     NameVisibility,
     Topmost,
     MiniMode,
+    MiniOrientation,
     Back,
     OpenWindow,
     Primary,
@@ -2361,6 +2362,10 @@ unsafe fn open_window_icon(dc: HDC, rect: RECT, dpi: u32, color: COLORREF) {
         &[(-0.5, 0.5), (6.0, -6.0)],
         &[(1.5, -6.0), (6.0, -6.0), (6.0, -1.5)],
     ];
+    draw_icon_lines(dc, rect, dpi, color, &lines);
+}
+
+unsafe fn draw_icon_lines(dc: HDC, rect: RECT, dpi: u32, color: COLORREF, lines: &[&[(f32, f32)]]) {
     let scale = dpi.max(96) as f32 / 96.0;
     let stroke = 1.5 * scale;
     if scaled_icon_path_antialiased(dc, rect, color, scale, stroke, |path, cx, cy, scale| {
@@ -2395,67 +2400,37 @@ unsafe fn open_window_icon(dc: HDC, rect: RECT, dpi: u32, color: COLORREF) {
         return;
     }
     SelectObject(dc, pen);
+    let point = |&(x, y): &(f32, f32)| POINT {
+        x: (cx + x * scale).round() as i32,
+        y: (cy + y * scale).round() as i32,
+    };
     for line in lines {
-        let mut points: [POINT; 5] = zeroed();
-        for (point, &(x, y)) in points.iter_mut().zip(line) {
-            point.x = (cx + x * scale).round() as i32;
-            point.y = (cy + y * scale).round() as i32;
+        let mut points = line.iter().map(point);
+        if let Some(start) = points.next() {
+            MoveToEx(dc, start.x, start.y, null_mut());
+            for end in points {
+                LineTo(dc, end.x, end.y);
+            }
         }
-        Polyline(dc, points.as_ptr(), line.len() as i32);
     }
     drop(saved);
     DeleteObject(pen);
 }
 
 unsafe fn mini_mode_icon(dc: HDC, rect: RECT, dpi: u32, color: COLORREF, expand: bool) {
-    let tip = if expand { 8.0 } else { 2.0 };
-    let tail = if expand { 2.0 } else { 8.0 };
-    let wing = if expand { 3.0 } else { 7.0 };
-    let dpi_scale = dpi.max(96) as f32 / 96.0;
-    let scale = if expand { 11.0 / 16.0 } else { 18.0 / 24.0 } * dpi_scale;
-    let stroke = 1.5 * dpi_scale;
-    if scaled_icon_path_antialiased(dc, rect, color, scale, stroke, |path, cx, cy, scale| {
-        for direction in [-1.0, 1.0] {
-            let point = |x: f32, y: f32| gdip::PointF {
-                X: cx + x * direction * scale,
-                Y: cy + y * direction * scale,
-            };
-            let shaft = [point(tail, -tail), point(tip, -tip)];
-            let head = [point(wing, -tip), point(tip, -tip), point(tip, -wing)];
-            if gdip::GdipStartPathFigure(path) != gdip::Ok
-                || gdip::GdipAddPathLine2(path, shaft.as_ptr(), shaft.len() as i32) != gdip::Ok
-                || gdip::GdipStartPathFigure(path) != gdip::Ok
-                || gdip::GdipAddPathLine2(path, head.as_ptr(), head.len() as i32) != gdip::Ok
-            {
-                return false;
-            }
-        }
-        true
-    }) {
-        return;
-    }
-    let Some(saved) = SavedDc::new(dc) else {
-        return;
+    let (tip, tail, wing, scale) = if expand {
+        (8.0, 2.0, 3.0, 11.0 / 16.0)
+    } else {
+        (2.0, 8.0, 7.0, 18.0 / 24.0)
     };
-    let cx = (rect.left + rect.right) as f32 / 2.0;
-    let cy = (rect.top + rect.bottom) as f32 / 2.0;
-    let pen = CreatePen(PS_SOLID, stroke.round().max(1.0) as i32, color);
-    if pen.is_null() {
-        return;
-    }
-    SelectObject(dc, pen);
-    for direction in [-1.0, 1.0] {
-        let point = |x: f32, y: f32| POINT {
-            x: (cx + x * direction * scale).round() as i32,
-            y: (cy + y * direction * scale).round() as i32,
-        };
-        let shaft = [point(tail, -tail), point(tip, -tip)];
-        let head = [point(wing, -tip), point(tip, -tip), point(tip, -wing)];
-        Polyline(dc, shaft.as_ptr(), shaft.len() as i32);
-        Polyline(dc, head.as_ptr(), head.len() as i32);
-    }
-    drop(saved);
-    DeleteObject(pen);
+    let (tip, tail, wing) = (tip * scale, tail * scale, wing * scale);
+    let lines: [&[(f32, f32)]; 4] = [
+        &[(-tail, tail), (-tip, tip)],
+        &[(-wing, tip), (-tip, tip), (-tip, wing)],
+        &[(tail, -tail), (tip, -tip)],
+        &[(wing, -tip), (tip, -tip), (tip, -wing)],
+    ];
+    draw_icon_lines(dc, rect, dpi, color, &lines);
 }
 
 unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selected: bool) -> bool {
@@ -2568,7 +2543,7 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
         } else {
             (ACCENT_SOFT, PICKER_BORDER, ACCENT)
         }
-    } else if selected && !matches!(style, ButtonStyle::MiniMode) {
+    } else if selected && !matches!(style, ButtonStyle::MiniMode | ButtonStyle::MiniOrientation) {
         (if pressed { PRESSED } else { ACCENT_SOFT }, ACCENT, ACCENT)
     } else if pressed {
         (PRESSED, BORDER, TEXT)
@@ -2584,6 +2559,7 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
                     | ButtonStyle::Back
                     | ButtonStyle::OpenWindow
                     | ButtonStyle::MiniMode
+                    | ButtonStyle::MiniOrientation
             ) {
                 MUTED
             } else {
@@ -2626,6 +2602,8 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
         settings_icon(item.hDC, item.rcItem, dpi, foreground);
     } else if matches!(style, ButtonStyle::MiniMode) {
         mini_mode_icon(item.hDC, item.rcItem, dpi, foreground, selected);
+    } else if matches!(style, ButtonStyle::MiniOrientation) {
+        crate::mini_orientation_icon::draw(item.hDC, item.rcItem, dpi, foreground, background);
     } else {
         let length = GetWindowTextLengthW(item.hwndItem).max(0) as usize;
         let mut text = vec![0_u16; length + 1];
@@ -3379,13 +3357,23 @@ unsafe fn draw_list_name(
         * (side + gap);
     // 关闭应用图标时不保留图标宽度
     let text_left = cell.left + pixels(4, dpi);
+    // 横版隐藏百分比时，整列参与选中和点击，文字与标记仍使用名称的内容宽度
+    let name_width = if mini_min_width.is_some()
+        && crate::app::mini_horizontal_active()
+        && SendMessageW(list, LVM_GETCOLUMNWIDTH, 1, 0) == 0
+    {
+        crate::mini_list::content_widths(column_width, dpi, images != 0)[0]
+    } else {
+        column_width
+    };
+    let name_right = cell.left + name_width - pixels(4, dpi);
     let mut content = RECT {
         left: if has_icon {
             text_left + icon_width + pixels(4, dpi)
         } else {
             text_left
         },
-        right: cell.right - pixels(4, dpi),
+        right: name_right,
         ..cell
     };
     font_for(dc, list);
@@ -3464,8 +3452,7 @@ unsafe fn draw_list_name(
         return true;
     }
     // 状态符号紧贴名称末端横向排列，关闭的状态不占位
-    let mut left =
-        (content.left + extent.cx + gap).min(cell.right - pixels(4, dpi) - badge_width + gap);
+    let mut left = (content.left + extent.cx + gap).min(name_right - badge_width + gap);
     let top = cell.top + (cell.bottom - cell.top - side) / 2;
     for (enabled, icon) in [
         (badges.topmost, WindowActionIcon::Topmost),
@@ -3878,6 +3865,7 @@ mod rendering_tests {
                 ("refresh", ButtonStyle::Refresh),
                 ("eye", ButtonStyle::NameVisibility),
                 ("mini", ButtonStyle::MiniMode),
+                ("mini orientation", ButtonStyle::MiniOrientation),
                 ("back", ButtonStyle::Back),
                 ("primary", ButtonStyle::Primary),
                 ("secondary", ButtonStyle::Secondary),
@@ -4127,6 +4115,60 @@ mod rendering_tests {
                 baseline,
                 "repeated buffer allocation leaked GDI objects"
             );
+        }
+    }
+
+    #[test]
+    fn mini_toolbar_icons_are_distinct_in_both_renderers() {
+        let _serial = GDI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for antialiased in [false, true] {
+            let _graphics =
+                antialiased.then(|| GdiPlusSession::new().expect("GDI+ startup failed"));
+            for dpi in [96, 120, 144, 168, 192] {
+                let face = if dpi == 120 || dpi == 168 {
+                    HOVER
+                } else {
+                    BACKGROUND
+                };
+                let mut rendered = Vec::new();
+                for expand in [None, Some(true), Some(false)] {
+                    unsafe {
+                        let canvas = Canvas::new(40, 40, face);
+                        match expand {
+                            None => crate::mini_orientation_icon::draw(
+                                canvas.dc,
+                                canvas.rect(),
+                                dpi,
+                                TEXT,
+                                face,
+                            ),
+                            Some(expand) => {
+                                mini_mode_icon(canvas.dc, canvas.rect(), dpi, TEXT, expand)
+                            }
+                        }
+                        let pixels = canvas.pixels();
+                        let mut ink = pixels
+                            .iter()
+                            .copied()
+                            .filter(|&pixel| pixel != dib_color(face));
+                        assert!(ink.clone().next().is_some());
+                        if expand.is_none() && face == HOVER {
+                            assert!(!pixels.contains(&dib_color(BACKGROUND)));
+                        }
+                        assert_eq!(
+                            ink.any(|pixel| pixel != dib_color(TEXT)),
+                            expand.is_none() || antialiased
+                        );
+                        assert!(
+                            !rendered.contains(&pixels),
+                            "identical toolbar icons at {dpi} DPI"
+                        );
+                        rendered.push(pixels);
+                    }
+                }
+            }
         }
     }
 

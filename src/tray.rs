@@ -28,17 +28,12 @@ impl Drop for OwnedIcon {
 
 pub struct TrayIcon {
     hwnd: HWND,
-    added: bool,
     icon: Option<OwnedIcon>,
 }
 
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
-        Self {
-            hwnd,
-            added: false,
-            icon: None,
-        }
+        Self { hwnd, icon: None }
     }
 
     pub unsafe fn add(&mut self) -> Result<(), String> {
@@ -75,9 +70,6 @@ impl TrayIcon {
                 result as u32,
             ));
         }
-        let icon_handle = icon.0;
-        self.icon = Some(icon);
-
         let mut tip = [0u16; 128];
         for (destination, character) in tip.iter_mut().zip("Trans".encode_utf16()) {
             *destination = character;
@@ -85,7 +77,7 @@ impl TrayIcon {
         let data = NOTIFYICONDATAW {
             uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP,
             uCallbackMessage: CALLBACK_MESSAGE,
-            hIcon: icon_handle,
+            hIcon: icon.0,
             szTip: tip,
             ..self.identity()
         };
@@ -98,8 +90,6 @@ impl TrayIcon {
                 error,
             ));
         }
-        self.added = true;
-
         let version = NOTIFYICONDATAW {
             Anonymous: NOTIFYICONDATAW_0 {
                 uVersion: NOTIFYICON_VERSION_4,
@@ -115,6 +105,7 @@ impl TrayIcon {
                 error,
             ));
         }
+        self.icon = Some(icon);
         Ok(())
     }
 
@@ -122,12 +113,11 @@ impl TrayIcon {
         if !self.hwnd.is_null() {
             Shell_NotifyIconW(NIM_DELETE, &self.identity());
         }
-        self.added = false;
         self.icon = None;
     }
 
     pub fn is_added(&self) -> bool {
-        self.added
+        self.icon.is_some()
     }
 
     fn identity(&self) -> NOTIFYICONDATAW {

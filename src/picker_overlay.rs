@@ -37,9 +37,7 @@ static CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 
 struct ShownTarget {
-    hwnd: HWND,
-    process_id: u32,
-    thread_id: u32,
+    identity: (HWND, u32, u32),
     bounds: RECT,
     border_dpi: [u32; 4],
 }
@@ -157,9 +155,7 @@ impl PickerOverlay {
             .into());
         };
         if self.shown.as_ref().is_some_and(|shown| {
-            shown.hwnd == target.hwnd
-                && shown.process_id == target.process_id
-                && shown.thread_id == target.thread_id
+            shown.identity == target.identity()
                 && same_bounds(&shown.bounds, &bounds)
                 && self
                     .borders
@@ -250,9 +246,7 @@ impl PickerOverlay {
             .into());
         }
         self.shown = Some(ShownTarget {
-            hwnd: target.hwnd,
-            process_id: target.process_id,
-            thread_id: target.thread_id,
+            identity: target.identity(),
             bounds,
             border_dpi,
         });

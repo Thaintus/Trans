@@ -124,15 +124,6 @@ Invoke-TransReleaseVersionTransaction -Workspace $workspaceDir @versionOptions -
         if (-not (Test-Path -LiteralPath $buildExe -PathType Leaf)) {
             throw "构建结束后未找到预期 EXE：$buildExe"
         }
-        $buildItem = Get-Item -LiteralPath $buildExe
-        if ($buildItem.Length -le 0) {
-            throw "构建产物为空：$buildExe"
-        }
-        Assert-X64GuiExecutable -Path $buildExe
-        $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($buildExe)
-        if ($versionInfo.FileVersion -cne $releaseVersion -or $versionInfo.ProductVersion -cne $releaseVersion) {
-            throw "构建产物版本与待发布版本不一致：$releaseVersion"
-        }
         $sourceHash = (Get-FileHash -LiteralPath $buildExe -Algorithm SHA256).Hash
         $releaseDir = Assert-WorkspacePath -Candidate (Get-TransReleaseDirectory -DistDirectory $distDir) -Workspace $workspaceDir
         $distExe = Assert-WorkspacePath -Candidate (Join-Path $releaseDir 'Trans.exe') -Workspace $workspaceDir
@@ -143,6 +134,10 @@ Invoke-TransReleaseVersionTransaction -Workspace $workspaceDir @versionOptions -
         try {
             [System.IO.File]::Copy($buildExe, $stageExe, $false)
             Assert-X64GuiExecutable -Path $stageExe
+            $versionInfo = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($stageExe)
+            if ($versionInfo.FileVersion -cne $releaseVersion -or $versionInfo.ProductVersion -cne $releaseVersion) {
+                throw "构建产物版本与待发布版本不一致：$releaseVersion"
+            }
             $outputHash = (Get-FileHash -LiteralPath $stageExe -Algorithm SHA256).Hash
             if ($sourceHash -ne $outputHash) {
                 throw '复制后的 EXE 校验失败'
@@ -151,11 +146,7 @@ Invoke-TransReleaseVersionTransaction -Workspace $workspaceDir @versionOptions -
             [System.IO.Directory]::Move($stageDir, $releaseDir)
         } finally {
             if (Test-Path -LiteralPath $stageDir) {
-                $resolvedStage = [System.IO.Path]::GetFullPath($stageDir)
-                $distPrefix = [System.IO.Path]::GetFullPath($distDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-                if (-not $resolvedStage.StartsWith($distPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
-                    throw "临时发布目录不在 dist 内：$resolvedStage"
-                }
+                $resolvedStage = Assert-WorkspacePath -Candidate $stageDir -Workspace $distDir
                 Remove-Item -LiteralPath $resolvedStage -Recurse -Force
             }
         }

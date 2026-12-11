@@ -491,8 +491,11 @@ unsafe extern "system" fn menu_corner_hook(code: i32, wparam: WPARAM, lparam: LP
                     && position.flags & SWP_SHOWWINDOW != 0
                 {
                     // 在菜单可见之前按本次定位尺寸裁剪，未改变尺寸时读取窗口原有尺寸
-                    let size =
-                        (position.flags & SWP_NOSIZE == 0).then(|| (position.cx, position.cy));
+                    let size = if position.flags & SWP_NOSIZE == 0 {
+                        Some((position.cx, position.cy))
+                    } else {
+                        None
+                    };
                     update_menu_corners(message.hwnd, None, MenuCornerEvent::PrepareShow(size));
                 }
             }

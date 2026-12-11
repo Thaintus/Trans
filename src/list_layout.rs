@@ -3,10 +3,12 @@ use std::mem::zeroed;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::Controls::{
-    HDM_GETITEMCOUNT, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SETCOLUMNWIDTH,
+    ShowScrollBar, HDM_GETITEMCOUNT, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SCROLL,
+    LVM_SETCOLUMNWIDTH,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SendMessageW, SWP_NOSIZE, WINDOWPOS,
+    GetClientRect, GetScrollPos, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_STYLE,
+    SB_HORZ, SWP_NOSIZE, WINDOWPOS, WS_HSCROLL,
 };
 
 thread_local! {
@@ -34,6 +36,53 @@ pub fn is_preparing(hwnd: HWND) -> bool {
 // 列尾留一个物理像素，避免原生滚动范围在临界宽度舍入后溢出
 pub fn column_capacity(client_width: i32) -> i32 {
     client_width.saturating_sub(1).max(0)
+}
+
+pub unsafe fn reset_horizontal_offset(hwnd: HWND) {
+    let offset = GetScrollPos(hwnd, SB_HORZ) as isize;
+    if offset != 0 {
+        SendMessageW(hwnd, LVM_SCROLL, (-offset) as usize, 0);
+    }
+}
+
+pub unsafe fn fit_columns<const N: usize>(
+    hwnd: HWND,
+    fitting: &Cell<bool>,
+    column_widths: impl Fn(i32) -> [i32; N],
+) {
+    if is_preparing(hwnd) || fitting.replace(true) {
+        return;
+    }
+    let client_width = || {
+        let mut bounds: RECT = zeroed();
+        (GetClientRect(hwnd, &mut bounds) != 0).then_some(bounds.right - bounds.left)
+    };
+    let mut width = client_width();
+    for _ in 0..3 {
+        let Some(current) = width.filter(|&w| w > 0) else {
+            break;
+        };
+        let targets = column_widths(column_capacity(current));
+        // 先缩窄再扩宽，避免逐列更新时临时超过可用宽度
+        for shrinking in [true, false] {
+            for (index, target) in targets.iter().copied().enumerate() {
+                let old = SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
+                if old != target && (old > target) == shrinking {
+                    SendMessageW(hwnd, LVM_SETCOLUMNWIDTH, index, target as isize);
+                }
+            }
+        }
+        reset_horizontal_offset(hwnd);
+        if GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_HSCROLL != 0 {
+            ShowScrollBar(hwnd, SB_HORZ, 0);
+        }
+        // 纵向滚动条显隐会改变客户区宽度，稳定后结束调整
+        width = client_width();
+        if width == Some(current) {
+            break;
+        }
+    }
+    fitting.set(false);
 }
 
 fn resize_capacity(client_width: i32, outer_width: i32, requested_width: i32) -> i32 {

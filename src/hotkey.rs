@@ -64,22 +64,7 @@ impl Hotkey {
         Ok(())
     }
 
-    pub fn parse(value: &str) -> Result<Option<Self>, String> {
-        Self::parse_value(value, false)
-    }
-
     pub(crate) fn parse_saved(value: &str) -> Result<Option<Self>, String> {
-        if value
-            .split('+')
-            .any(|part| legacy_win_modifier(part.trim()))
-        {
-            Self::parse_value(value, true)
-        } else {
-            Self::parse(value)
-        }
-    }
-
-    fn parse_value(value: &str, allow_legacy_win: bool) -> Result<Option<Self>, String> {
         let value = value.trim();
         if value.eq_ignore_ascii_case("None") {
             return Ok(None);
@@ -105,13 +90,6 @@ impl Hotkey {
                 .into());
             }
             if legacy_win_modifier(part) {
-                if !allow_legacy_win {
-                    return Err(tr(
-                        "快捷键修饰键只支持 Ctrl、Alt 和 Shift",
-                        "Only Ctrl, Alt, and Shift modifiers are supported",
-                    )
-                    .into());
-                }
                 if legacy_win {
                     return Err(format!(
                         "{} {part}",
