@@ -45,6 +45,9 @@ const INPUT_THEME_SUBCLASS: usize = 0x5452_5348;
 const HOTKEY_TEXT_SUBCLASS: usize = 0x5452_534b;
 const COMPACT_CHECKBOX_SUBCLASS: usize = 0x5452_5354;
 const TRACKBAR_THEME_SUBCLASS: usize = 0x5452_5352;
+const TRACKBAR_COMPACT: usize = 1;
+const TRACKBAR_THUMB_HOT: usize = 2;
+const TRACKBAR_THUMB_COLD: usize = 4;
 const TBM_GETPOS: u32 = WM_USER;
 const TRACKBAR_FIRST_CENTER: *const u16 = windows_sys::core::w!("Trans.Ui.Trackbar.FirstCenter");
 const TRACKBAR_LAST_CENTER: *const u16 = windows_sys::core::w!("Trans.Ui.Trackbar.LastCenter");
@@ -315,9 +318,6 @@ pub unsafe fn draw_rounded_surface(
     if dc.is_null() || rect.right <= rect.left || rect.bottom <= rect.top {
         return false;
     }
-    let Some(_saved) = SavedDc::new(dc) else {
-        return false;
-    };
     let short_side = (rect.right - rect.left).min(rect.bottom - rect.top);
     let radius = radius.max(0).min((short_side + 1) / 2);
     let border = border
@@ -327,6 +327,9 @@ pub unsafe fn draw_rounded_surface(
         return true;
     }
     // GDI+ 不可用时保留原生绘制，不重复尝试已经失败的抗锯齿路径
+    let Some(_saved) = SavedDc::new(dc) else {
+        return false;
+    };
     if let Some((border_color, width)) = border {
         if !rounded_gdi(dc, rect, radius, border_color) {
             return false;
@@ -492,17 +495,9 @@ unsafe extern "system" fn button_hover_proc(
             // 自绘按钮会完整填充矩形，避免默认擦底先显示灰块
             return 1;
         }
-        WM_MOUSEMOVE if data == 0 => {
-            let mut tracking = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                dwHoverTime: 0,
-            };
-            if TrackMouseEvent(&mut tracking) != 0 {
-                SetWindowSubclass(hwnd, Some(button_hover_proc), subclass, 1);
-                InvalidateRect(hwnd, null(), 0);
-            }
+        WM_MOUSEMOVE if data == 0 && track_mouse_leave(hwnd) => {
+            SetWindowSubclass(hwnd, Some(button_hover_proc), subclass, 1);
+            InvalidateRect(hwnd, null(), 0);
         }
         WM_MOUSELEAVE => {
             SetWindowSubclass(hwnd, Some(button_hover_proc), subclass, 0);
@@ -580,7 +575,7 @@ unsafe extern "system" fn compact_checkbox_proc(
         }
         WM_ERASEBKGND => return 1,
         WM_MOUSEMOVE if data == 0 => {
-            track_combo_hover(hwnd);
+            track_mouse_leave(hwnd);
             SetWindowSubclass(hwnd, Some(compact_checkbox_proc), subclass, 1);
             InvalidateRect(hwnd, null(), 0);
         }
@@ -637,15 +632,15 @@ unsafe fn draw_compact_checkbox(hwnd: HWND, dc: HDC, rect: RECT, hovered: bool) 
     let focused =
         enabled && GetFocus() == hwnd && checkbox_parent_ui_state(hwnd) & UISF_HIDEFOCUS == 0;
     let right_aligned = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & BS_RIGHT as u32 != 0;
-    let length = GetWindowTextLengthW(hwnd).max(0) as usize;
-    let mut text = vec![0_u16; length + 1];
+    // 复选框和按钮使用程序内置的短标签，不包含外部窗口标题
+    let mut text = [0_u16; 128];
     let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
     font_for(dc, hwnd);
-    let mut size: SIZE = zeroed();
-    GetTextExtentPoint32W(dc, text.as_ptr(), copied, &mut size);
     let side = pixels(if right_aligned { 12 } else { 13 }, dpi);
     let gap = pixels(4, dpi);
     let text_left = if right_aligned {
+        let mut size: SIZE = zeroed();
+        GetTextExtentPoint32W(dc, text.as_ptr(), copied, &mut size);
         (rect.right - size.cx).max(rect.left + side + gap)
     } else {
         rect.left + side + gap
@@ -1099,7 +1094,7 @@ unsafe extern "system" fn input_theme_proc(
         }
         WM_NCHITTEST => return HTCLIENT as isize,
         WM_MOUSEMOVE if data == 0 => {
-            track_combo_hover(hwnd);
+            track_mouse_leave(hwnd);
             SetWindowSubclass(hwnd, Some(input_theme_proc), subclass, 1);
             RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
         }
@@ -1280,14 +1275,14 @@ unsafe fn position_combo_edit(combo: HWND) {
     );
 }
 
-unsafe fn track_combo_hover(hwnd: HWND) {
+unsafe fn track_mouse_leave(hwnd: HWND) -> bool {
     let mut tracking = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
         hwndTrack: hwnd,
         dwHoverTime: 0,
     };
-    TrackMouseEvent(&mut tracking);
+    TrackMouseEvent(&mut tracking) != 0
 }
 
 unsafe extern "system" fn combo_edit_theme_proc(
@@ -1300,7 +1295,7 @@ unsafe extern "system" fn combo_edit_theme_proc(
 ) -> LRESULT {
     match message {
         WM_MOUSEMOVE if data == 0 => {
-            track_combo_hover(hwnd);
+            track_mouse_leave(hwnd);
             SetWindowSubclass(hwnd, Some(combo_edit_theme_proc), subclass, 1);
             InvalidateRect(GetParent(hwnd), null(), 0);
         }
@@ -1348,7 +1343,7 @@ unsafe extern "system" fn combo_theme_proc(
             return GetStockObject(WHITE_BRUSH) as isize;
         }
         WM_MOUSEMOVE if data == 0 => {
-            track_combo_hover(hwnd);
+            track_mouse_leave(hwnd);
             SetWindowSubclass(hwnd, Some(combo_theme_proc), subclass, 1);
             InvalidateRect(hwnd, null(), 0);
         }
@@ -1403,10 +1398,8 @@ unsafe fn draw_combo_frame(hwnd: HWND, dc: HDC, rect: RECT) -> bool {
     };
     let dpi = GetDpiForWindow(hwnd).max(96);
     let info = combo_info(hwnd);
-    let focused = GetFocus() == hwnd
-        || info
-            .as_ref()
-            .is_some_and(|info| GetFocus() == info.hwndItem);
+    let focus = GetFocus();
+    let focused = focus == hwnd || info.as_ref().is_some_and(|info| focus == info.hwndItem);
     let dropped = SendMessageW(hwnd, CB_GETDROPPEDSTATE, 0, 0) != 0;
     let mut cursor: POINT = zeroed();
     let hovered = GetCursorPos(&mut cursor) != 0 && {
@@ -1470,34 +1463,17 @@ unsafe fn draw_combo_frame(hwnd: HWND, dc: HDC, rect: RECT) -> bool {
         if selection == CB_ERR as isize {
             return true;
         }
-        let length = SendMessageW(hwnd, CB_GETLBTEXTLEN, selection as usize, 0);
-        if length < 0 {
-            return true;
-        }
-        let mut text = vec![0_u16; length as usize + 1];
-        let copied = SendMessageW(
-            hwnd,
-            CB_GETLBTEXT,
-            selection as usize,
-            text.as_mut_ptr() as isize,
-        );
-        if copied < 0 {
-            return true;
-        }
-        font_for(dc, hwnd);
-        SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, if disabled { DISABLED_TEXT } else { TEXT });
-        let mut content = RECT {
+        let content = RECT {
             left: rect.left + pixels(9, dpi),
             right: button.left - pixels(6, dpi),
             ..rect
         };
-        DrawTextW(
+        draw_combo_label(
             dc,
-            text.as_ptr(),
-            copied as i32,
-            &mut content,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            hwnd,
+            selection as usize,
+            content,
+            if disabled { DISABLED_TEXT } else { TEXT },
         );
     }
     true
@@ -1727,35 +1703,48 @@ unsafe fn draw_combo_item_content(item: &DRAWITEMSTRUCT) -> bool {
     if item.itemID == u32::MAX {
         return true;
     }
-    let length = SendMessageW(item.hwndItem, CB_GETLBTEXTLEN, item.itemID as usize, 0);
-    if length < 0 {
-        return true;
-    }
-    let mut text = vec![0_u16; length as usize + 1];
-    let copied = SendMessageW(
-        item.hwndItem,
-        CB_GETLBTEXT,
-        item.itemID as usize,
-        text.as_mut_ptr() as isize,
-    );
-    if copied < 0 {
-        return true;
-    }
-    font_for(item.hDC, item.hwndItem);
-    SetBkMode(item.hDC, TRANSPARENT as i32);
-    SetTextColor(item.hDC, if selected { ACCENT } else { TEXT });
     let mut content = item.rcItem;
     let margin = pixels(9, GetDpiForWindow(item.hwndItem).max(96));
     content.left += margin;
     content.right -= margin;
-    DrawTextW(
+    draw_combo_label(
         item.hDC,
+        item.hwndItem,
+        item.itemID as usize,
+        content,
+        if selected { ACCENT } else { TEXT },
+    );
+    true
+}
+
+unsafe fn draw_combo_label(dc: HDC, hwnd: HWND, index: usize, mut content: RECT, color: COLORREF) {
+    let length = SendMessageW(hwnd, CB_GETLBTEXTLEN, index, 0);
+    if length < 0 {
+        return;
+    }
+    // CB_GETLBTEXT 不接受容量参数，长窗口标题仍按实测长度分配
+    let mut short = [0_u16; 256];
+    let mut long;
+    let text = if (length as usize) < short.len() {
+        &mut short[..]
+    } else {
+        long = vec![0_u16; length as usize + 1];
+        &mut long[..]
+    };
+    let copied = SendMessageW(hwnd, CB_GETLBTEXT, index, text.as_mut_ptr() as isize);
+    if copied < 0 {
+        return;
+    }
+    font_for(dc, hwnd);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, color);
+    DrawTextW(
+        dc,
         text.as_ptr(),
         copied as i32,
         &mut content,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
-    true
 }
 
 unsafe fn back_icon(hdc: HDC, rect: RECT, dpi: u32, color: COLORREF) {
@@ -2605,8 +2594,7 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
     } else if matches!(style, ButtonStyle::MiniOrientation) {
         crate::mini_orientation_icon::draw(item.hDC, item.rcItem, dpi, foreground, background);
     } else {
-        let length = GetWindowTextLengthW(item.hwndItem).max(0) as usize;
-        let mut text = vec![0_u16; length + 1];
+        let mut text = [0_u16; 128];
         let copied = GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32);
         font_for(item.hDC, item.hwndItem);
         SetBkMode(item.hDC, TRANSPARENT as i32);
@@ -2788,7 +2776,7 @@ pub unsafe fn install_trackbar_theme(hwnd: HWND, compact: bool) -> bool {
         hwnd,
         Some(trackbar_theme_proc),
         TRACKBAR_THEME_SUBCLASS,
-        compact as usize,
+        if compact { TRACKBAR_COMPACT } else { 0 },
     ) != 0
 }
 
@@ -2798,7 +2786,7 @@ unsafe extern "system" fn trackbar_theme_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     subclass: usize,
-    compact: usize,
+    data: usize,
 ) -> LRESULT {
     let probing = TRACKBAR_PROBE.with(|probe| probe.get() == hwnd as usize);
     if probing {
@@ -2834,8 +2822,9 @@ unsafe extern "system" fn trackbar_theme_proc(
             let dc = BeginPaint(hwnd, &mut paint);
             // 隐藏滑块只消费失效区，避免残留消息覆盖同位置的可见控件
             if !dc.is_null()
+                && IsRectEmpty(&paint.rcPaint) == 0
                 && IsWindowVisible(hwnd) != 0
-                && !paint_trackbar(hwnd, dc, compact != 0)
+                && !paint_trackbar(hwnd, dc, data, Some(paint.rcPaint))
             {
                 DefSubclassProc(hwnd, WM_PRINTCLIENT, dc as usize, PRF_CLIENT as isize);
             }
@@ -2847,18 +2836,9 @@ unsafe extern "system" fn trackbar_theme_proc(
             if lparam & PRF_CHECKVISIBLE as isize != 0 && IsWindowVisible(hwnd) == 0 {
                 return 0;
             }
-            if paint_trackbar(hwnd, wparam as HDC, compact != 0) {
+            if paint_trackbar(hwnd, wparam as HDC, data, None) {
                 return 0;
             }
-        }
-        WM_MOUSEMOVE => {
-            let mut tracking = TRACKMOUSEEVENT {
-                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                dwFlags: TME_LEAVE,
-                hwndTrack: hwnd,
-                ..zeroed()
-            };
-            TrackMouseEvent(&mut tracking);
         }
         WM_NCDESTROY => {
             RemoveWindowSubclass(hwnd, Some(trackbar_theme_proc), subclass);
@@ -2868,8 +2848,12 @@ unsafe extern "system" fn trackbar_theme_proc(
     // 在原生处理状态变化前扩展失效区，使同步绘制也覆盖旧进度和光晕
     let redraw = match message {
         TBM_SETPOS | TBM_SETRANGE | TBM_SETRANGEMIN | TBM_SETRANGEMAX => wparam != 0,
-        WM_MOUSEMOVE
-        | WM_MOUSELEAVE
+        WM_MOUSEMOVE => {
+            track_mouse_leave(hwnd);
+            // 拖动时始终更新进度，普通移动只在手柄悬停状态改变时请求整帧重绘
+            GetCapture() == hwnd || data & trackbar_thumb(hwnd).1 == 0
+        }
+        WM_MOUSELEAVE
         | WM_LBUTTONDOWN
         | WM_LBUTTONUP
         | WM_KEYDOWN
@@ -2893,7 +2877,7 @@ unsafe extern "system" fn trackbar_theme_proc(
         InvalidateRect(hwnd, null(), 0);
     }
     let result = DefSubclassProc(hwnd, message, wparam, lparam);
-    if compact == 0
+    if data & TRACKBAR_COMPACT == 0
         && matches!(message, WM_THEMECHANGED | WM_DPICHANGED_AFTERPARENT)
         && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & TBS_VERT == 0
     {
@@ -2903,7 +2887,29 @@ unsafe extern "system" fn trackbar_theme_proc(
     result
 }
 
-unsafe fn paint_trackbar(hwnd: HWND, dc: HDC, compact: bool) -> bool {
+unsafe fn trackbar_thumb(hwnd: HWND) -> (RECT, usize) {
+    let mut thumb: RECT = zeroed();
+    SendMessageW(
+        hwnd,
+        TBM_GETTHUMBRECT,
+        0,
+        (&mut thumb as *mut RECT) as LPARAM,
+    );
+    let mut cursor: POINT = zeroed();
+    let hot = GetCursorPos(&mut cursor) != 0
+        && ScreenToClient(hwnd, &mut cursor) != 0
+        && PtInRect(&thumb, cursor) != 0;
+    (
+        thumb,
+        if hot {
+            TRACKBAR_THUMB_HOT
+        } else {
+            TRACKBAR_THUMB_COLD
+        },
+    )
+}
+
+unsafe fn paint_trackbar(hwnd: HWND, dc: HDC, data: usize, dirty: Option<RECT>) -> bool {
     let mut client: RECT = zeroed();
     if dc.is_null() || GetClientRect(hwnd, &mut client) == 0 {
         return false;
@@ -2915,13 +2921,25 @@ unsafe fn paint_trackbar(hwnd: HWND, dc: HDC, compact: bool) -> bool {
     let dpi = GetDpiForWindow(hwnd).max(96);
     let enabled = IsWindowEnabled(hwnd) != 0;
     let vertical = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & TBS_VERT != 0;
-    let mut thumb: RECT = zeroed();
-    SendMessageW(
-        hwnd,
-        TBM_GETTHUMBRECT,
-        0,
-        (&mut thumb as *mut RECT) as LPARAM,
-    );
+    let compact = data & TRACKBAR_COMPACT != 0;
+    let (thumb, hover) = trackbar_thumb(hwnd);
+    // 仅完整重绘后记录悬停状态，局部重绘可能未覆盖手柄，离屏打印不影响此记录
+    if let Some(dirty) = dirty {
+        let current = (data & TRACKBAR_COMPACT)
+            | if EqualRect(&dirty, &client) != 0 {
+                hover
+            } else {
+                0
+            };
+        if data != current {
+            SetWindowSubclass(
+                hwnd,
+                Some(trackbar_theme_proc),
+                TRACKBAR_THEME_SUBCLASS,
+                current,
+            );
+        }
+    }
     let mut channel: RECT = zeroed();
     SendMessageW(
         hwnd,
@@ -2937,10 +2955,6 @@ unsafe fn paint_trackbar(hwnd: HWND, dc: HDC, compact: bool) -> bool {
             channel.right = (last - 1) as i32;
         }
     }
-    let mut cursor: POINT = zeroed();
-    let hot = GetCursorPos(&mut cursor) != 0
-        && ScreenToClient(hwnd, &mut cursor) != 0
-        && PtInRect(&thumb, cursor) != 0;
     let keyboard_focus = GetFocus() == hwnd
         && SendMessageW(hwnd, WM_QUERYUISTATE, 0, 0) as u32 & UISF_HIDEFOCUS == 0;
     let visual = TrackbarVisual {
@@ -2951,7 +2965,7 @@ unsafe fn paint_trackbar(hwnd: HWND, dc: HDC, compact: bool) -> bool {
         compact,
         vertical,
         enabled,
-        highlighted: hot || keyboard_focus || GetCapture() == hwnd,
+        highlighted: hover == TRACKBAR_THUMB_HOT || keyboard_focus || GetCapture() == hwnd,
     };
     if let Some(buffer) = PaintBuffer::new(dc, client) {
         if draw_trackbar_frame(buffer.dc(), visual) && buffer.present(dc) {
@@ -3242,15 +3256,10 @@ unsafe fn fit_mini_icon_name(
     (end, show_badges)
 }
 
-unsafe fn draw_list_name(
-    draw: &NMLVCUSTOMDRAW,
-    badges: WindowBadges,
-    mini_min_width: Option<i32>,
-) -> bool {
+unsafe fn draw_list_name(draw: &NMLVCUSTOMDRAW, mini_min_width: Option<i32>) -> bool {
     let list = draw.nmcd.hdr.hwndFrom;
     let row = draw.nmcd.dwItemSpec;
     let dc = draw.nmcd.hdc;
-    let images = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) as HIMAGELIST;
     let mut bounds = RECT {
         left: LVIR_BOUNDS as i32,
         ..zeroed()
@@ -3266,8 +3275,19 @@ unsafe fn draw_list_name(
     {
         return false;
     }
-    // DrawTextExW 的省略处理最多额外写入四个字符
-    let mut text = [0_u16; LIST_NAME_CAPACITY + 4];
+    let Some(_saved) = SavedDc::new(dc) else {
+        return false;
+    };
+    let cell = RECT {
+        right: bounds.left + column_width,
+        ..bounds
+    };
+    match IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom) {
+        ERROR => return false,
+        NULLREGION => return true,
+        _ => {}
+    }
+    let images = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0) as HIMAGELIST;
     let mut item = LVITEMW {
         mask: LVIF_IMAGE | LVIF_STATE,
         iItem: row as i32,
@@ -3277,29 +3297,8 @@ unsafe fn draw_list_name(
     if SendMessageW(list, LVM_GETITEMW, 0, &mut item as *mut LVITEMW as LPARAM) == 0 {
         return false;
     }
-    let mut name = LVITEMW {
-        pszText: text.as_mut_ptr(),
-        cchTextMax: LIST_NAME_CAPACITY as i32,
-        ..zeroed()
-    };
-    let length = SendMessageW(
-        list,
-        LVM_GETITEMTEXTW,
-        row,
-        &mut name as *mut LVITEMW as LPARAM,
-    );
-    let Some(_saved) = SavedDc::new(dc) else {
-        return false;
-    };
-    let cell = RECT {
-        right: bounds.left + column_width,
-        ..bounds
-    };
-    if IntersectClipRect(dc, cell.left, cell.top, cell.right, cell.bottom) == ERROR {
-        return false;
-    }
     let selected = item.state & LVIS_SELECTED != 0;
-    let focused = GetFocus() == list;
+    let focused = selected && GetFocus() == list;
     let mut foreground = if selected {
         GetSysColor(if focused {
             COLOR_HIGHLIGHTTEXT
@@ -3350,6 +3349,7 @@ unsafe fn draw_list_name(
         && ImageList_GetIconSize(images, &mut icon_width, &mut icon_height) != 0;
     let gap = pixels(2, dpi);
     let side = pixels(LIST_BADGE_SIDE, dpi).min((cell.bottom - cell.top).max(1));
+    let badges = window_badges(draw.nmcd.lItemlParam as usize);
     let mut badge_width = [badges.topmost, badges.container, badges.hidden]
         .into_iter()
         .filter(|enabled| *enabled)
@@ -3376,24 +3376,39 @@ unsafe fn draw_list_name(
         right: name_right,
         ..cell
     };
-    font_for(dc, list);
-    let mut draw_length = length.clamp(0, name.cchTextMax as isize - 1) as usize;
-    let mut text_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-    if let Some(minimum) = mini_min_width.filter(|_| has_icon) {
+    let mini_icon = mini_min_width.filter(|_| has_icon);
+    let icon_only = mini_icon.is_some_and(|minimum| {
         let mut parent: RECT = zeroed();
-        let at_minimum = GetClientRect(GetParent(list), &mut parent) != 0
-            && parent.right - parent.left <= pixels(minimum, dpi);
-        let (visible, show_badges) = if at_minimum {
-            (0, false)
-        } else {
-            fit_mini_icon_name(
-                dc,
-                &mut text,
-                draw_length,
-                content.right - content.left,
-                badge_width,
-            )
+        GetClientRect(GetParent(list), &mut parent) != 0
+            && parent.right - parent.left <= pixels(minimum, dpi)
+    });
+    // DrawTextExW 的省略处理最多额外写入四个字符
+    let mut text = [0_u16; LIST_NAME_CAPACITY + 4];
+    let mut draw_length = 0;
+    let mut text_flags = DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
+    if !icon_only && content.right > content.left {
+        font_for(dc, list);
+        let mut name = LVITEMW {
+            pszText: text.as_mut_ptr(),
+            cchTextMax: LIST_NAME_CAPACITY as i32,
+            ..zeroed()
         };
+        let length = SendMessageW(
+            list,
+            LVM_GETITEMTEXTW,
+            row,
+            &mut name as *mut LVITEMW as LPARAM,
+        );
+        draw_length = length.clamp(0, name.cchTextMax as isize - 1) as usize;
+    }
+    if mini_icon.is_some() && draw_length > 0 {
+        let (visible, show_badges) = fit_mini_icon_name(
+            dc,
+            &mut text,
+            draw_length,
+            content.right - content.left,
+            badge_width,
+        );
         draw_length = visible;
         text[visible] = 0;
         if !show_badges {
@@ -3496,8 +3511,7 @@ pub unsafe fn draw_list(draw: &mut NMLVCUSTOMDRAW, mini_min_width: Option<i32>) 
             (CDRF_NEWFONT | notify_subitems) as LRESULT
         }
         stage if stage == CDDS_ITEMPREPAINT | CDDS_SUBITEM && draw.iSubItem == 0 => {
-            let badges = window_badges(draw.nmcd.lItemlParam as usize);
-            if draw_list_name(draw, badges, mini_min_width) {
+            if draw_list_name(draw, mini_min_width) {
                 CDRF_SKIPDEFAULT as LRESULT
             } else {
                 CDRF_DODEFAULT as LRESULT
@@ -3971,6 +3985,31 @@ mod rendering_tests {
                 }
                 assert_eq!(partial.pixels(), reference.pixels());
             }
+        }
+    }
+
+    #[test]
+    fn scrollbar_matches_direct_drawing_in_an_offset_gutter() {
+        let _serial = GDI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _graphics = GdiPlusSession::new().expect("GDI+ startup failed");
+        unsafe {
+            let reference = Canvas::new(96, 120, SENTINEL);
+            let partial = Canvas::new(96, 120, SENTINEL);
+            let gutter = RECT {
+                left: 70,
+                top: 9,
+                right: 88,
+                bottom: 109,
+            };
+            let buffer = PaintBuffer::new(partial.dc, gutter).expect("buffer creation failed");
+            for dc in [reference.dc, buffer.dc()] {
+                fill(dc, &gutter, BACKGROUND);
+                draw_scrollbar(dc, inset(gutter, 2), 24, 46, 144, true, true);
+            }
+            assert!(buffer.present(partial.dc));
+            assert_eq!(partial.pixels(), reference.pixels());
         }
     }
 

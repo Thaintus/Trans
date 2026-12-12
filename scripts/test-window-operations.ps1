@@ -320,6 +320,30 @@ try {
         snapshot = [TransWindowOpsNativeV1]::Layered($target); recoveredAfterLayerClearAndHideShow = $true
     })
     Save-Screenshot 'window-50-percent'
+    # Only send native control messages to the isolated test slider. No system input.
+    $slider = Get-Control 106
+    $bounds = [TransWindowOpsNativeV1]::Bounds($slider)
+    $center = ([int]($bounds.Height / 2) -shl 16) -bor [int]($bounds.Width / 2)
+    $point = $center
+    $positions = @()
+    try {
+        [void][TransWindowOpsNativeV1]::Send($slider, 0x0201, 1, $center)
+        foreach ($offset in @(0.18, -0.18, 0.09)) {
+            $point = $center + [int]($bounds.Width * $offset)
+            [void][TransWindowOpsNativeV1]::Send($slider, 0x0200, 1, $point)
+            $percent = [TransWindowOpsNativeV1]::Send($slider, 0x0400, 0, 0)
+            $positions += $percent
+            Wait-Alpha ([int][Math]::Round((100 - $percent) * 255 / 100))
+            Wait-Smoke { [TransWindowOpsNativeV1]::Text((Get-Control 105)) -eq "$percent%" } 'live slider percentage'
+        }
+    } finally {
+        [void][TransWindowOpsNativeV1]::Send($slider, 0x0202, 0, $point)
+    }
+    Assert-Smoke ($positions[0] -gt 50 -and $positions[1] -lt 50 -and
+        $positions[2] -gt 50 -and $positions[2] -lt $positions[0] -and
+        (Get-RowCount) -eq 1 -and
+        [TransWindowOpsNativeV1]::Send((Get-Control 128), 0x1032, 0, 0) -eq 1
+    ) 'drag preview updates target alpha and retains the selected row' $positions
     Click-Control 120
     Wait-Smoke { [TransWindowOpsNativeV1]::Layered($target).Opaque -and (Get-RowCount) -eq 0 } 'restore current removes row and restores opacity'
     Observe-Smoke {

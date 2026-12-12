@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::ptr::null_mut;
 use std::rc::Rc;
@@ -58,30 +58,34 @@ impl WindowKey {
 
 struct PrivateName {
     cookie: usize,
-    title: String,
+    title: [u8; 7],
 }
 
 pub(crate) struct PrivacyNames {
     property_name: Vec<u16>,
     names: HashMap<WindowKey, PrivateName>,
-    used_names: HashSet<String>,
+    used_names: HashSet<[u8; 7]>,
     next_cookie: usize,
+    next_sweep: usize,
 }
 
 impl PrivacyNames {
     pub(crate) fn new() -> Result<Self, String> {
         let mut nonce = [0u8; 16];
         random_bytes(&mut nonce)?;
-        let nonce: String = nonce.iter().map(|byte| format!("{byte:02X}")).collect();
-        let property_name = format!("Trans.Privacy.{}.{nonce}", unsafe { GetCurrentProcessId() })
-            .encode_utf16()
-            .chain(Some(0))
-            .collect();
+        let nonce = u128::from_be_bytes(nonce);
+        let property_name = format!("Trans.Privacy.{}.{nonce:032X}", unsafe {
+            GetCurrentProcessId()
+        })
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
         Ok(Self {
             property_name,
             names: HashMap::new(),
             used_names: HashSet::new(),
             next_cookie: 1,
+            next_sweep: 32,
         })
     }
 
@@ -98,10 +102,16 @@ impl PrivacyNames {
         if let Some(name) = self.names.get(&key) {
             let cookie = unsafe { GetPropW(window.hwnd, self.property_name.as_ptr()) };
             if cookie as usize == name.cookie && key.matches() {
-                return Ok(name.title.clone());
+                return Ok(name.title.into_iter().map(char::from).collect());
             }
         }
         let title = self.unused_name()?;
+        // 仅分配新代号时分批清理失效窗口，存活窗口和本次会话用过的代号仍保留
+        if self.names.len() >= self.next_sweep {
+            self.names.retain(|key, _| key.matches());
+            self.next_sweep = self.names.len().saturating_mul(2).max(32);
+            self.names.shrink_to(self.next_sweep);
+        }
         let cookie = self.next_cookie;
         self.next_cookie = cookie.checked_add(1).ok_or(tr(
             "隐私窗口标记已耗尽，无法生成隐私名称",
@@ -132,18 +142,12 @@ impl PrivacyNames {
                 return Err(tr("窗口身份或隐私标记已变化，无法生成隐私名称", "The window identity or privacy marker changed; a private name cannot be generated").into());
             }
         }
-        self.used_names.insert(title.clone());
-        self.names.insert(
-            key,
-            PrivateName {
-                cookie,
-                title: title.clone(),
-            },
-        );
-        Ok(title)
+        self.used_names.insert(title);
+        self.names.insert(key, PrivateName { cookie, title });
+        Ok(title.into_iter().map(char::from).collect())
     }
 
-    fn unused_name(&self) -> Result<String, String> {
+    fn unused_name(&self) -> Result<[u8; 7], String> {
         for _ in 0..64 {
             let title = random_name()?;
             if !self.used_names.contains(&title) {
@@ -178,6 +182,7 @@ impl Drop for PrivacyNames {
 struct CachedIcon {
     token: usize,
     index: i32,
+    live: bool,
 }
 
 // 控件应设置 LVS_SHAREIMAGELISTS，替换或销毁前先解除对该列表的引用
@@ -185,7 +190,7 @@ pub(crate) struct IconList {
     handle: HIMAGELIST,
     dpi: u32,
     icons: HashMap<WindowKey, CachedIcon>,
-    free_indices: Vec<i32>,
+    free_indices: BinaryHeap<i32>,
     _thread: PhantomData<Rc<()>>,
 }
 
@@ -201,7 +206,7 @@ impl IconList {
             handle,
             dpi,
             icons: HashMap::new(),
-            free_indices: Vec::new(),
+            free_indices: BinaryHeap::new(),
             _thread: PhantomData,
         };
         let icon = unsafe { LoadIconW(null_mut(), IDI_APPLICATION) };
@@ -250,7 +255,14 @@ impl IconList {
             }
         };
         if key.matches() {
-            self.icons.insert(key, CachedIcon { token, index });
+            self.icons.insert(
+                key,
+                CachedIcon {
+                    token,
+                    index,
+                    live: false,
+                },
+            );
         } else if index > 0 {
             self.free_indices.push(index);
             return 0;
@@ -263,24 +275,18 @@ impl IconList {
     where
         I: IntoIterator<Item = (&'a WindowInfo, usize)>,
     {
-        let live: HashMap<_, _> = windows
-            .into_iter()
-            .map(|(window, token)| (WindowKey::of(window), token))
-            .collect();
-        let stale: Vec<_> = self
-            .icons
-            .iter()
-            .filter(|(key, icon)| {
-                !key.matches()
-                    || !live
-                        .get(*key)
-                        .is_some_and(|token| compatible_tokens(icon.token, *token))
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        for key in stale {
-            self.remove_cached(key);
+        for (window, token) in windows {
+            if let Some(icon) = self.icons.get_mut(&WindowKey::of(window)) {
+                icon.live = compatible_tokens(icon.token, token);
+            }
         }
+        self.icons.retain(|key, icon| {
+            let keep = std::mem::take(&mut icon.live) && key.matches();
+            if !keep && icon.index > 0 {
+                self.free_indices.push(icon.index);
+            }
+            keep
+        });
         self.trim_unused_tail();
     }
 
@@ -293,18 +299,13 @@ impl IconList {
     }
 
     fn trim_unused_tail(&mut self) {
-        loop {
-            let last = unsafe { ImageList_GetImageCount(self.handle) } - 1;
-            if last <= 0 {
+        while let Some(&index) = self.free_indices.peek() {
+            if index != unsafe { ImageList_GetImageCount(self.handle) } - 1
+                || unsafe { ImageList_Remove(self.handle, index) } == 0
+            {
                 break;
             }
-            let Some(position) = self.free_indices.iter().position(|index| *index == last) else {
-                break;
-            };
-            if unsafe { ImageList_Remove(self.handle, last) } == 0 {
-                break;
-            }
-            self.free_indices.swap_remove(position);
+            self.free_indices.pop();
         }
     }
 }
@@ -342,16 +343,18 @@ fn random_bytes(bytes: &mut [u8]) -> Result<(), String> {
     }
 }
 
-fn random_name() -> Result<String, String> {
-    let mut name = String::with_capacity(7);
+fn random_name() -> Result<[u8; 7], String> {
+    let mut name = [0; 7];
+    let mut len = 0;
     for _ in 0..64 {
         let mut bytes = [0u8; 16];
         random_bytes(&mut bytes)?;
         for byte in bytes {
             // 丢弃末尾 4 个取值，避免 36 个字符出现取模偏差
             if byte < 252 {
-                name.push(ALPHABET[(byte % 36) as usize] as char);
-                if name.len() == 7 {
+                name[len] = ALPHABET[(byte % 36) as usize];
+                len += 1;
+                if len == name.len() {
                     return Ok(name);
                 }
             }

@@ -639,6 +639,22 @@ unsafe fn set_host_transitions_disabled(host: HWND, disabled: bool) -> Result<()
 }
 
 impl ContainerState {
+    unsafe fn sync_title(&self, host: HWND) {
+        let mut buffer = [0u16; 1024];
+        let count = GetWindowTextW(self.target.hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
+        let title = &buffer[..count.max(0) as usize];
+        // 直接比较 UTF-16，移动或缩放时不为未变化的标题分配字符串
+        if self.title.borrow().encode_utf16().eq(title.iter().copied()) {
+            return;
+        }
+        let title = String::from_utf16_lossy(title);
+        if *self.title.borrow() != title {
+            let text = wide(&title);
+            self.title.replace(title);
+            SetWindowTextW(host, text.as_ptr());
+        }
+    }
+
     unsafe fn target_exists(&self) -> bool {
         if IsWindow(self.target.hwnd) == 0 {
             return false;
@@ -1275,9 +1291,12 @@ impl WindowContainer {
             } else {
                 None
             };
-            let state = Box::new(ContainerState {
+            let mut state = ContainerState {
                 host_nonce: nonce,
-                target: window.clone(),
+                target: WindowInfo {
+                    title: String::new(),
+                    ..*window
+                },
                 property: ownership_property.to_vec(),
                 token,
                 original_style: GetWindowLongPtrW(window.hwnd, GWL_STYLE) as u32,
@@ -1312,7 +1331,7 @@ impl WindowContainer {
                 title: RefCell::new(window.title.clone()),
                 icons: ContainerIcons::default(),
                 taskbar_group: RefCell::new(None),
-            });
+            };
             state.validate()?;
             if state.dpi_context.is_null() {
                 return Err(last_error(tr(
@@ -1339,7 +1358,6 @@ impl WindowContainer {
                 ))
                 .into());
             }
-            let mut state = state;
             state.original_owner = OwnerIdentity::capture(window.hwnd, nonce)?;
             state.validate_original_owner()?;
             state.original_placement = placement;
@@ -1416,7 +1434,7 @@ impl WindowContainer {
                 .into());
             }
             // 控制器与宿主分别持有状态，窗口消息重入销毁宿主后调用栈仍可安全收尾
-            let state: Rc<ContainerState> = Rc::from(state);
+            let state = Rc::new(state);
             let state_ptr = Rc::into_raw(state.clone());
             SetLastError(0);
             let previous = SetWindowLongPtrW(host, GWLP_USERDATA, state_ptr as isize);
@@ -1755,12 +1773,7 @@ impl WindowContainer {
             if visible && !minimized {
                 state.target_restore_pending.set(false);
             }
-            let title = window_title(state.target.hwnd);
-            if *state.title.borrow() != title {
-                state.title.replace(title.clone());
-                let title = wide(&title);
-                SetWindowTextW(self.hwnd, title.as_ptr());
-            }
+            state.sync_title(self.hwnd);
             let state = self.state()?;
             state.validate()?;
             if !visible {
@@ -1819,11 +1832,7 @@ impl WindowContainer {
                 return Ok(());
             }
         }
-        let title = window_title(state.target.hwnd);
-        if *state.title.borrow() != title {
-            state.title.replace(title.clone());
-            SetWindowTextW(self.hwnd, wide(&title).as_ptr());
-        }
+        state.sync_title(self.hwnd);
         let state = self.state()?;
         state.validate()?;
         if !visible {
@@ -2496,12 +2505,6 @@ unsafe fn register_class() -> Result<(), String> {
             std::io::Error::from_raw_os_error(*code as i32)
         )),
     }
-}
-
-unsafe fn window_title(hwnd: HWND) -> String {
-    let mut buffer = [0u16; 1024];
-    let count = GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
-    String::from_utf16_lossy(&buffer[..count.max(0) as usize])
 }
 
 fn class_name() -> Vec<u16> {

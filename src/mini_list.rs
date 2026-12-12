@@ -8,13 +8,13 @@ use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::list_layout::{set_list_cell, set_list_percent};
 use crate::localization::tr;
 use crate::ui_theme;
-use crate::window_control::{same_window, WindowInfo};
+use crate::window_control::WindowInfo;
 
-#[derive(Clone)]
 pub struct Entry {
-    pub window: WindowInfo,
+    pub identity: (HWND, u32, u32),
     pub token: usize,
     pub title: String,
     pub transparency: u8,
@@ -60,7 +60,7 @@ fn wide(value: &str) -> Vec<u16> {
 }
 
 fn same_entry(left: &Entry, right: &Entry) -> bool {
-    same_window(&left.window, &right.window) && left.token == right.token
+    left.identity == right.identity && left.token == right.token
 }
 
 pub(crate) fn content_widths(capacity: i32, dpi: u32, show_icons: bool) -> [i32; 2] {
@@ -80,21 +80,6 @@ fn column_widths(capacity: i32, dpi: u32, show_icons: bool, horizontal: bool) ->
     let [name, percent] = content_widths(capacity, dpi, show_icons);
     // 横版让实际列、选区和点击区域填满列表，名称内容仍按原来的节奏展开
     [if horizontal { capacity - percent } else { name }, percent]
-}
-
-unsafe fn set_cell(hwnd: HWND, row: usize, column: i32, value: &str) -> bool {
-    let mut text = wide(value);
-    let item = LVITEMW {
-        iSubItem: column,
-        pszText: text.as_mut_ptr(),
-        ..zeroed()
-    };
-    SendMessageW(
-        hwnd,
-        LVM_SETITEMTEXTW,
-        row,
-        &item as *const LVITEMW as isize,
-    ) != 0
 }
 
 impl MiniList {
@@ -188,6 +173,21 @@ impl MiniList {
         }
     }
 
+    pub fn dirty(&self) -> bool {
+        self.dirty
+    }
+
+    // 调用方已确认身份与顺序不变，写入失败后由完整同步恢复
+    pub unsafe fn update_percent(&mut self, index: usize, percent: u8) -> bool {
+        if self.dirty || index >= self.entries.len() || !set_list_percent(self.hwnd, index, percent)
+        {
+            self.dirty = true;
+            return false;
+        }
+        self.entries[index].transparency = percent;
+        true
+    }
+
     pub unsafe fn sync(&mut self, entries: Vec<Entry>) -> Result<(), String> {
         let rebuild = self.dirty
             || entries.len() != self.entries.len()
@@ -195,17 +195,25 @@ impl MiniList {
                 .iter()
                 .zip(&self.entries)
                 .all(|(left, right)| same_entry(left, right));
-        let old_top = SendMessageW(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-        let top_entry = self.entry(old_top).cloned();
-        let selected = SendMessageW(
-            self.hwnd,
-            LVM_GETNEXTITEM,
-            usize::MAX,
-            LVNI_SELECTED as isize,
-        );
-        let selected_entry = (selected >= 0)
-            .then(|| self.entry(selected as usize).cloned())
-            .flatten();
+        let (top, selected) = if rebuild && !entries.is_empty() {
+            let new_index = |index| {
+                let previous = self.entry(index)?;
+                entries.iter().position(|entry| same_entry(entry, previous))
+            };
+            let old_top = SendMessageW(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            let selected = SendMessageW(
+                self.hwnd,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as isize,
+            );
+            (
+                new_index(old_top).unwrap_or_else(|| old_top.min(entries.len() - 1)),
+                usize::try_from(selected).ok().and_then(new_index),
+            )
+        } else {
+            (0, None)
+        };
         // 修改期间禁止通过行号取旧数据，失败后只有完整同步成功才恢复访问
         self.dirty = true;
         let redraw = RedrawGuard::new(self.hwnd);
@@ -225,24 +233,11 @@ impl MiniList {
         self.entries = entries;
         self.dirty = false;
         if rebuild {
-            let selected = selected_entry.as_ref().and_then(|previous| {
-                self.entries
-                    .iter()
-                    .find(|entry| same_entry(entry, previous))
-            });
-            self.select(selected.map(|entry| &entry.window));
+            self.select_index(selected);
         }
         drop(redraw);
         self.fit_columns();
         if rebuild && !self.entries.is_empty() {
-            let top = top_entry
-                .as_ref()
-                .and_then(|previous| {
-                    self.entries
-                        .iter()
-                        .position(|entry| same_entry(entry, previous))
-                })
-                .unwrap_or_else(|| old_top.min(self.entries.len() - 1));
             let mut bounds = RECT {
                 left: LVIR_BOUNDS as i32,
                 ..zeroed()
@@ -286,7 +281,7 @@ impl MiniList {
                     mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | LVIF_INDENT,
                     iItem: index as i32,
                     pszText: text.as_mut_ptr(),
-                    lParam: entry.window.hwnd as isize,
+                    lParam: entry.identity.0 as isize,
                     iImage: entry.image,
                     iIndent: 0,
                     ..zeroed()
@@ -302,14 +297,16 @@ impl MiniList {
                 }
             } else {
                 let previous = &self.entries[index];
-                if previous.title != entry.title && !set_cell(self.hwnd, index, 0, &entry.title) {
+                if previous.title != entry.title
+                    && !set_list_cell(self.hwnd, index, 0, &entry.title)
+                {
                     return false;
                 }
                 if previous.image != entry.image {
                     let item = LVITEMW {
                         mask: LVIF_PARAM | LVIF_IMAGE,
                         iItem: index as i32,
-                        lParam: entry.window.hwnd as isize,
+                        lParam: entry.identity.0 as isize,
                         iImage: entry.image,
                         ..zeroed()
                     };
@@ -321,7 +318,7 @@ impl MiniList {
                 }
             }
             if (rebuild || self.entries[index].transparency != entry.transparency)
-                && !set_cell(self.hwnd, index, 1, &format!("{}%", entry.transparency))
+                && !set_list_percent(self.hwnd, index, entry.transparency)
             {
                 return false;
             }
@@ -333,6 +330,14 @@ impl MiniList {
         if self.dirty {
             return;
         }
+        self.select_index(window.and_then(|window| {
+            self.entries
+                .iter()
+                .position(|entry| entry.identity == window.identity())
+        }));
+    }
+
+    unsafe fn select_index(&self, index: Option<usize>) {
         let clear = LVITEMW {
             stateMask: LVIS_SELECTED | LVIS_FOCUSED,
             ..zeroed()
@@ -343,11 +348,7 @@ impl MiniList {
             usize::MAX,
             &clear as *const LVITEMW as isize,
         );
-        if let Some(index) = window.and_then(|window| {
-            self.entries
-                .iter()
-                .position(|entry| same_window(&entry.window, window))
-        }) {
+        if let Some(index) = index {
             let selected = LVITEMW {
                 stateMask: LVIS_SELECTED | LVIS_FOCUSED,
                 state: LVIS_SELECTED | LVIS_FOCUSED,

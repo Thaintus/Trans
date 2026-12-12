@@ -15,7 +15,7 @@ use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWi
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::localization::tr;
-use crate::ui_theme;
+use crate::ui_theme::{self, pixels};
 
 pub const SCROLL_CHANGED: u32 = WM_APP + 4;
 const LAYOUT_NOTICE: u32 = WM_APP + 51;
@@ -31,10 +31,6 @@ struct ScrollGeometry {
     thumb_top: i32,
     thumb_height: i32,
     travel: i32,
-}
-
-fn pixels(value: i32, dpi: u32) -> i32 {
-    ((value as i64 * dpi.max(96) as i64 + 48) / 96) as i32
 }
 
 struct PanelState {
@@ -331,33 +327,37 @@ impl PanelState {
 
     unsafe fn draw(&self, dc: HDC, rect: &RECT) {
         FillRect(dc, rect, GetStockObject(WHITE_BRUSH));
-        let saved = SaveDC(dc);
-        if saved == 0 {
-            return;
-        }
         let dpi = self.dpi.get();
         let offset = self.applied_offset.get();
-        let right = self.content_width() - 1;
+        let content_width = self.content_width();
         for (top, bottom) in [(36, 244), (284, 340), (388, 462), (506, 566)] {
+            let top = pixels(top, dpi) - offset;
+            let bottom = pixels(bottom, dpi) - offset;
+            // 保留边缘一像素的抗锯齿余量，滚动条单独重绘时跳过所有分组
+            if rect.left >= content_width || rect.bottom < top || rect.top > bottom {
+                continue;
+            }
             ui_theme::draw_rounded_surface(
                 dc,
                 &RECT {
                     left: 1,
-                    top: pixels(top, dpi) - offset,
-                    right,
-                    bottom: pixels(bottom, dpi) - offset,
+                    top,
+                    right: content_width - 1,
+                    bottom,
                 },
                 pixels(6, dpi),
                 ui_theme::BACKGROUND,
                 Some((ui_theme::BORDER, 1)),
             );
         }
-        RestoreDC(dc, saved);
+        if rect.right <= content_width {
+            return;
+        }
         if let Some(geometry) = self.scroll_geometry() {
             ui_theme::draw_scrollbar(
                 dc,
                 RECT {
-                    left: self.content_width(),
+                    left: content_width,
                     top: geometry.top,
                     right: self.width.get(),
                     bottom: geometry.bottom,
@@ -379,13 +379,13 @@ pub struct SettingsPanel {
 
 impl SettingsPanel {
     pub unsafe fn new(parent: HWND) -> Result<Self, String> {
-        let class_name: Vec<u16> = "Trans.SettingsPanel.v1\0".encode_utf16().collect();
+        let class_name = windows_sys::core::w!("Trans.SettingsPanel.v1");
         let instance = GetModuleHandleW(null());
         let class = WNDCLASSW {
             lpfnWndProc: Some(panel_proc),
             hInstance: instance,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            lpszClassName: class_name.as_ptr(),
+            lpszClassName: class_name,
             ..zeroed()
         };
         if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
@@ -416,7 +416,7 @@ impl SettingsPanel {
         });
         let hwnd = CreateWindowExW(
             WS_EX_CONTROLPARENT,
-            class_name.as_ptr(),
+            class_name,
             null(),
             WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
             0,
@@ -561,12 +561,10 @@ unsafe extern "system" fn panel_proc(
         WM_PAINT => {
             let mut paint: PAINTSTRUCT = zeroed();
             let dc = BeginPaint(hwnd, &mut paint);
-            if !dc.is_null() {
-                let mut client: RECT = zeroed();
-                GetClientRect(hwnd, &mut client);
-                // GDI 和 GDI+ 共用零原点缓冲，目标 DC 保留 BeginPaint 的失效区剪裁
-                if let Some(buffer) = ui_theme::PaintBuffer::new(dc, client) {
-                    state.draw(buffer.dc(), &client);
+            if !dc.is_null() && IsRectEmpty(&paint.rcPaint) == 0 {
+                // 缓冲只覆盖失效区域，保留客户区坐标和目标 DC 的子控件剪裁
+                if let Some(buffer) = ui_theme::PaintBuffer::new(dc, paint.rcPaint) {
+                    state.draw(buffer.dc(), &paint.rcPaint);
                     if !buffer.present(dc) {
                         state.draw(dc, &paint.rcPaint);
                     }

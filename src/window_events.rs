@@ -211,80 +211,77 @@ impl WindowEvents {
                 }
                 true
             });
+            if targets.is_empty() {
+                self.checks.shrink_to_fit();
+                events.pending.shrink_to_fit();
+            }
             events.targets = targets;
         });
     }
 
     pub fn take_ready(&mut self) -> WindowEventUpdates {
-        let pending = EVENTS.with(|events| {
-            let mut events = events.borrow_mut();
-            events.notification_posted = false;
-            std::mem::take(&mut events.pending)
-        });
-        let mut updates = WindowEventUpdates {
-            refresh_list: !pending.is_empty(),
-            has_window_events: !pending.is_empty(),
-            ready: Vec::new(),
-            taskbar: Vec::new(),
-        };
         let now = Instant::now();
-        for ((hwnd, token), pending) in pending {
-            let target = EVENTS.with(|events| {
-                events
-                    .borrow()
+        let mut updates = WindowEventUpdates::default();
+        EVENTS.with_borrow_mut(|events| {
+            events.notification_posted = false;
+            updates.refresh_list = !events.pending.is_empty();
+            updates.has_window_events = updates.refresh_list;
+            // 仅处理内存中的事件，复用队列容量，释放借用后再调用窗口 API
+            for ((hwnd, token), pending) in events.pending.drain() {
+                let target = events
                     .targets
                     .get(&hwnd)
-                    .filter(|target| target.token == token)
-                    .copied()
-            });
-            let Some(target) = target else {
-                self.checks.remove(&hwnd);
-                continue;
-            };
-            if pending.cancel_prior_checks {
-                self.checks.remove(&hwnd);
-            }
-            if !target.maintain || !pending.request_maintenance {
-                continue;
-            }
-            if target.container {
-                // 容器按当前事件同步状态，不建立透明度恢复或短时补检批次
-                self.checks.remove(&hwnd);
-                updates.queue_ready(hwnd, token);
-                if pending.request_taskbar {
-                    updates.taskbar.push((hwnd as HWND, token));
+                    .filter(|target| target.token == token);
+                let Some(target) = target else {
+                    self.checks.remove(&hwnd);
+                    continue;
+                };
+                if pending.cancel_prior_checks {
+                    self.checks.remove(&hwnd);
                 }
-                continue;
-            }
-            // 新活动先结算已到期批次，不能吞掉旧批次的最终任务栏维护
-            if self
-                .checks
-                .get(&hwnd)
-                .is_some_and(|check| check.token != token || check.ends_at <= now)
-            {
-                if let Some(check) = self.checks.remove(&hwnd) {
-                    if check.token == token {
-                        updates.finish_batch(hwnd, &check);
+                if !target.maintain || !pending.request_maintenance {
+                    continue;
+                }
+                if target.container {
+                    // 容器按当前事件同步状态，不建立透明度恢复或短时补检批次
+                    self.checks.remove(&hwnd);
+                    updates.queue_ready(hwnd, token);
+                    if pending.request_taskbar {
+                        updates.taskbar.push((hwnd as HWND, token));
+                    }
+                    continue;
+                }
+                // 新活动先结算已到期批次，不能吞掉旧批次的最终任务栏维护
+                if self
+                    .checks
+                    .get(&hwnd)
+                    .is_some_and(|check| check.token != token || check.ends_at <= now)
+                {
+                    if let Some(check) = self.checks.remove(&hwnd) {
+                        if check.token == token {
+                            updates.finish_batch(hwnd, &check);
+                        }
                     }
                 }
+                // 每个新活动立即检查，后续短时补检可延长但整批不超过一秒
+                self.checks
+                    .entry(hwnd)
+                    .and_modify(|check| {
+                        check.next_check = now;
+                        check.ends_at = (now + Duration::from_millis(ACTIVITY_SETTLE_MS)).min(
+                            check.batch_started + Duration::from_millis(MAX_BATCH_DURATION_MS),
+                        );
+                        check.request_taskbar |= pending.request_taskbar;
+                    })
+                    .or_insert(PendingCheck {
+                        token,
+                        batch_started: now,
+                        next_check: now,
+                        ends_at: now + Duration::from_millis(ACTIVITY_SETTLE_MS),
+                        request_taskbar: pending.request_taskbar,
+                    });
             }
-            // 每个新活动立即检查，后续短时补检可延长但整批不超过一秒
-            self.checks
-                .entry(hwnd)
-                .and_modify(|check| {
-                    check.next_check = now;
-                    check.ends_at = (now + Duration::from_millis(ACTIVITY_SETTLE_MS))
-                        .min(check.batch_started + Duration::from_millis(MAX_BATCH_DURATION_MS));
-                    check.request_taskbar |= pending.request_taskbar;
-                })
-                .or_insert(PendingCheck {
-                    token,
-                    batch_started: now,
-                    next_check: now,
-                    ends_at: now + Duration::from_millis(ACTIVITY_SETTLE_MS),
-                    request_taskbar: pending.request_taskbar,
-                });
-        }
+        });
 
         self.checks.retain(|hwnd, check| {
             if check.ends_at <= now {
@@ -305,14 +302,15 @@ impl WindowEvents {
         let now = Instant::now();
         self.checks
             .values()
-            .map(|check| {
-                let duration = check.deadline().saturating_duration_since(now);
+            .map(PendingCheck::deadline)
+            .min()
+            .map(|deadline| {
+                let duration = deadline.saturating_duration_since(now);
                 // 向上取整，避免毫秒截断使定时器提前触发
                 let milliseconds =
                     duration.as_millis() + u128::from(duration.subsec_nanos() % 1_000_000 != 0);
                 milliseconds.clamp(1, u128::from(u32::MAX)) as u32
             })
-            .min()
     }
 }
 
@@ -361,6 +359,11 @@ fn replacing_window_token_discards_old_events_and_scheduled_checks() {
     assert_eq!(current.ready, [(hwnd, 2)]);
     assert_eq!(current.taskbar, [(hwnd, 2)]);
     assert!(monitor.next_delay_ms().is_none());
+    assert!(!monitor.take_ready().has_window_events);
+    assert!(EVENTS.with_borrow(|events| events.pending.capacity() > 0));
+    monitor.set_targets([]);
+    assert_eq!(EVENTS.with_borrow(|events| events.pending.capacity()), 0);
+    assert_eq!(monitor.checks.capacity(), 0);
 }
 
 unsafe extern "system" fn window_event(

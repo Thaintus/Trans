@@ -418,6 +418,10 @@ try {
     Test-HorizontalMiniActions
     Click-Control 130
     Assert-Smoke ((Get-Caption 140) -eq '设置') 'settings_caption_chinese'
+    $autostart = Get-Control 158
+    Assert-Smoke ((Get-Caption 158) -eq '开机自启' -and
+        -not [TransSmokeNativeV1]::IsWindowEnabled($autostart) -and
+        [TransSmokeNativeV1]::Send($autostart, 0x00F0, 0, 0) -eq 0) 'smoke_profile_disables_autostart'
     $minimumSettings = [TransSmokeNativeV1]::Minimum($root)
     Assert-Smoke ($minimumMain.MinTrackSize.X -eq $minimumSettings.MinTrackSize.X -and $minimumMain.MinTrackSize.Y -eq $minimumSettings.MinTrackSize.Y) 'same_minimum_dimensions' @{ width = $minimumSettings.MinTrackSize.X; height = $minimumSettings.MinTrackSize.Y }
     $initialSettingsBounds = [TransSmokeNativeV1]::Bounds($root)
@@ -428,6 +432,11 @@ try {
     Assert-Smoke ([TransSmokeNativeV1]::Class($languageCombo) -eq 'ComboBox' -and [TransSmokeNativeV1]::Send($languageCombo, 0x0146, 0, 0) -eq 2 -and [TransSmokeNativeV1]::ComboItemText($languageCombo, 0) -eq '中文' -and [TransSmokeNativeV1]::ComboItemText($languageCombo, 1) -eq 'English') 'language_dropdown_has_two_choices'
     $languageBounds = [TransSmokeNativeV1]::Bounds($languageCombo)
     $trayBounds = [TransSmokeNativeV1]::Bounds((Get-Control 142))
+    $autostartBounds = [TransSmokeNativeV1]::Bounds($autostart)
+    $iconsBounds = [TransSmokeNativeV1]::Bounds((Get-Control 143))
+    Assert-Smoke ($trayBounds.Bottom -le $autostartBounds.Top -and
+        $autostartBounds.Bottom -le $iconsBounds.Top -and
+        $autostartBounds.Left -eq $trayBounds.Left) 'autostart_between_tray_and_icons'
     $expectedLanguageHeight = [int][Math]::Round(32 * [TransSmokeNativeV1]::GetDpiForWindow($languageCombo) / 96)
     Assert-Smoke ($languageBounds.Bottom -le $trayBounds.Top -and [Math]::Abs($languageBounds.Height - $expectedLanguageHeight) -le 1) 'language_dropdown_is_first_configuration_row' @{ languageTop = $languageBounds.Top; languageBottom = $languageBounds.Bottom; trayTop = $trayBounds.Top; actualHeight = $languageBounds.Height; expectedHeight = $expectedLanguageHeight }
     Assert-EmptyHotkey $false 'empty_shortcut_chinese_disabled'
@@ -439,6 +448,7 @@ try {
     Wait-Smoke { (Get-Caption 140) -eq 'Settings' } 'language keyboard selection applied'
     Assert-Smoke ([TransSmokeNativeV1]::Send($languageCombo, 0x0147, 0, 0) -eq 1 -and [TransSmokeNativeV1]::Send($languageCombo, 0x0157, 0, 0) -eq 0) 'language_dropdown_keyboard_commits_english'
     Assert-Smoke ((Get-Caption 140) -eq 'Settings' -and (Get-Caption 151) -eq 'General' -and (Get-Caption 146) -eq 'Exit Trans') 'switch_english_immediately'
+    Assert-Smoke ((Get-Caption 158) -eq 'Start with Windows') 'autostart_caption_english'
     Assert-Smoke (([IO.File]::ReadAllText($settingsPath)) -match '(?m)^language=en\r?$') 'english_language_saved'
     Assert-EmptyHotkey $false 'empty_shortcut_english_disabled'
     $emptyHotkeyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 148))

@@ -1,40 +1,54 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use crate::localization::tr;
 use crate::window_control::{ChangedWindowInfo, WindowInfo};
 
 // 原标题和 PID 参与搜索，每个空白分词都必须匹配其中一项
-pub fn filter_windows(
-    windows: &[WindowInfo],
+pub fn filter_windows<'a>(
+    windows: &'a [WindowInfo],
     tracked: &[ChangedWindowInfo],
     query: &str,
     self_process_id: u32,
-) -> Vec<WindowInfo> {
+) -> impl Iterator<Item = &'a WindowInfo> + 'a {
     let tracked: HashSet<_> = tracked.iter().map(|row| row.window.identity()).collect();
-    let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    let terms: Vec<_> = query
+        .split_whitespace()
+        .map(|term| {
+            (
+                term.to_lowercase(),
+                term.bytes().all(|b| b.is_ascii_digit()),
+            )
+        })
+        .collect();
     windows
         .iter()
-        .filter(|window| window.process_id != self_process_id)
-        .filter(|window| !tracked.contains(&window.identity()))
-        .filter(|window| {
+        .filter(move |window| window.process_id != self_process_id)
+        .filter(move |window| !tracked.contains(&window.identity()))
+        .filter(move |window| {
             if terms.is_empty() {
                 return true;
             }
             let title = window.title.to_lowercase();
-            let process_id = window.process_id.to_string();
-            terms
-                .iter()
-                .all(|term| fuzzy_match(&title, term) || fuzzy_match(&process_id, term))
+            let mut pid = None;
+            terms.iter().all(|(term, numeric)| {
+                fuzzy_match(&title, term)
+                    || (*numeric
+                        && fuzzy_match(
+                            pid.get_or_insert_with(|| window.process_id.to_string()),
+                            term,
+                        ))
+            })
         })
-        .cloned()
-        .collect()
 }
 
-pub fn display_title(window: &WindowInfo) -> String {
+pub fn display_title(window: &WindowInfo) -> Cow<'_, str> {
     if window.title.trim().is_empty() {
         tr("无标题窗口", "Untitled window").into()
+    } else if window.title.contains(['\r', '\n', '\t']) {
+        window.title.replace(['\r', '\n', '\t'], " ").into()
     } else {
-        window.title.replace(['\r', '\n', '\t'], " ")
+        Cow::Borrowed(&window.title)
     }
 }
 
@@ -82,9 +96,13 @@ fn search_hides_renamed_tracked_windows_and_keeps_reused_handles() {
     };
     let windows = [renamed, reused];
     let tracked = [tracked];
-    for query in ["文W 42", "new i\u{307}", "İ"] {
-        let matches = filter_windows(&windows, &tracked, query, 0);
-        assert_eq!(matches.len(), 1, "{query}");
-        assert_eq!(matches[0].identity(), windows[1].identity());
+    for query in ["文W 42", "new i\u{307}", "İ", "4 2", ""] {
+        let mut matches = filter_windows(&windows, &tracked, query, 0);
+        assert!(
+            std::ptr::eq(matches.next().unwrap(), &windows[1]),
+            "{query}"
+        );
+        assert!(matches.next().is_none(), "{query}");
     }
+    assert!(filter_windows(&windows, &tracked, "24", 0).next().is_none());
 }

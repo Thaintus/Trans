@@ -144,31 +144,13 @@ fn inside(rect: &RECT, point: POINT) -> bool {
     point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
 }
 
-unsafe fn draw_geometry(
-    dc: HDC,
-    shape: &ScrollGeometry,
-    origin: POINT,
-    hovered: bool,
-    dragging: bool,
-) {
-    let gutter = RECT {
-        left: shape.gutter.left - origin.x,
-        top: shape.gutter.top - origin.y,
-        right: shape.gutter.right - origin.x,
-        bottom: shape.gutter.bottom - origin.y,
-    };
-    FillRect(dc, &gutter, GetStockObject(WHITE_BRUSH) as HBRUSH);
+unsafe fn draw_geometry(dc: HDC, shape: &ScrollGeometry, hovered: bool, dragging: bool) {
+    FillRect(dc, &shape.gutter, GetStockObject(WHITE_BRUSH));
     if shape.track.bottom > shape.track.top && shape.max_position > shape.min_position {
-        let track = RECT {
-            left: shape.track.left - origin.x,
-            top: shape.track.top - origin.y,
-            right: shape.track.right - origin.x,
-            bottom: shape.track.bottom - origin.y,
-        };
         ui_theme::draw_scrollbar(
             dc,
-            track,
-            shape.thumb_top - origin.y,
+            shape.track,
+            shape.thumb_top,
             shape.thumb_height,
             shape.dpi,
             hovered,
@@ -229,44 +211,18 @@ impl ScrollState {
                         shape.gutter.right,
                         shape.gutter.bottom,
                     );
-                    let buffer_rect = RECT {
-                        right: shape.gutter.right - shape.gutter.left,
-                        bottom: shape.gutter.bottom - shape.gutter.top,
-                        ..zeroed()
-                    };
                     let presented =
-                        ui_theme::PaintBuffer::new(dc, buffer_rect).is_some_and(|buffer| {
-                            // 零原点缓冲避免 GDI+ 忽略 GDI 原点造成错位
+                        ui_theme::PaintBuffer::new(dc, shape.gutter).is_some_and(|buffer| {
                             draw_geometry(
                                 buffer.dc(),
                                 &shape,
-                                POINT {
-                                    x: shape.gutter.left,
-                                    y: shape.gutter.top,
-                                },
                                 signature.hovered,
                                 signature.dragging,
                             );
-                            BitBlt(
-                                dc,
-                                shape.gutter.left,
-                                shape.gutter.top,
-                                buffer_rect.right,
-                                buffer_rect.bottom,
-                                buffer.dc(),
-                                0,
-                                0,
-                                SRCCOPY,
-                            ) != 0
+                            buffer.present(dc)
                         });
                     if !presented {
-                        draw_geometry(
-                            dc,
-                            &shape,
-                            POINT { x: 0, y: 0 },
-                            signature.hovered,
-                            signature.dragging,
-                        );
+                        draw_geometry(dc, &shape, signature.hovered, signature.dragging);
                     }
                     RestoreDC(dc, saved);
                     self.last_paint.set(Some(signature));
@@ -319,6 +275,9 @@ impl ScrollState {
         let target_top =
             (thumb_offset * max_offset + shape.travel as i64 / 2) / shape.travel as i64;
         let current_top = SendMessageW(hwnd, LVM_GETTOPINDEX, 0, 0).max(0);
+        if target_top == current_top as i64 {
+            return;
+        }
         let mut row: RECT = RECT {
             left: LVIR_BOUNDS as i32,
             ..zeroed()
@@ -339,9 +298,7 @@ impl ScrollState {
         // 通过列表原生像素滚动保留行对齐，并避免 WM_VSCROLL 的 16 位位置截断
         let distance = ((target_top - current_top as i64) * row_height as i64)
             .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        if distance != 0 {
-            SendMessageW(hwnd, LVM_SCROLL, 0, distance as LPARAM);
-        }
+        SendMessageW(hwnd, LVM_SCROLL, 0, distance as LPARAM);
     }
 }
 

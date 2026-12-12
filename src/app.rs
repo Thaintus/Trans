@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::fmt::Write;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
 
@@ -23,8 +24,10 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+use crate::autostart;
 use crate::compact_menu;
 use crate::hotkey::Hotkey;
+use crate::list_layout::{percent_text, set_list_cell, set_list_percent};
 use crate::localization::{set_language, tr, Language};
 use crate::picker_overlay::PickerOverlay;
 use crate::presentation::{IconList, PrivacyNames};
@@ -125,6 +128,7 @@ const ID_DEFAULT_CONTAINER: i32 = 154;
 const ID_VERSION: i32 = 155;
 const ID_VERSION_TITLE: i32 = 156;
 const ID_VERSION_LABEL: i32 = 157;
+const ID_AUTOSTART: i32 = 158;
 const ID_PRESETS_TITLE: i32 = 160;
 const ID_PRESETS_SAVE: i32 = 161;
 const ID_PROJECT_LABEL: i32 = 164;
@@ -163,7 +167,7 @@ const MINI_ACTION_BUTTON_SIZE: i32 = 24;
 const MIN_MAIN_BODY_HEIGHT: i32 = 262;
 const DEFAULT_HEADER_HEIGHT: i32 = 18;
 const MAIN_STYLE: u32 = (WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX) | WS_CLIPCHILDREN;
-const BUTTON_SELECTED_PROP: &str = "Trans.Ui.Selected";
+const BUTTON_SELECTED_PROP: *const u16 = windows_sys::core::w!("Trans.Ui.Selected");
 
 thread_local! {
     static MAIN_FRAME: crate::container_frame::ContainerFrame = const { crate::container_frame::ContainerFrame::without_maximize() };
@@ -191,8 +195,8 @@ thread_local! {
     static LIST_COLUMN_WEIGHTS: Cell<[u32; 3]> = const { Cell::new([3, 1, 1]) };
     static LIST_COLUMN_REQUEST: Cell<Option<(usize, i32)>> = const { Cell::new(None) };
     static SEARCH_REQUEST: RefCell<Option<SearchRequest>> = const { RefCell::new(None) };
-    static WINDOW_OPTIONS: RefCell<Vec<WindowInfo>> = const { RefCell::new(Vec::new()) };
-    static WINDOW_CHOICE: RefCell<Option<WindowInfo>> = const { RefCell::new(None) };
+    static WINDOW_OPTIONS: RefCell<Vec<(HWND, u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static WINDOW_CHOICE: Cell<Option<(HWND, u32, u32)>> = const { Cell::new(None) };
 }
 
 struct SearchRequest {
@@ -246,9 +250,9 @@ unsafe fn queue_window_choice(hwnd: HWND, combo: HWND, first_match: bool) {
         return;
     }
     let index = index.max(0) as usize;
-    let choice = WINDOW_OPTIONS.with(|options| options.borrow().get(index).cloned());
+    let choice = WINDOW_OPTIONS.with(|options| options.borrow().get(index).copied());
     if choice.is_some() {
-        WINDOW_CHOICE.with(|pending| *pending.borrow_mut() = choice);
+        WINDOW_CHOICE.set(choice);
         invalidate_window_search();
         post(hwnd, EVENT_WINDOW_CHOOSE, next_interaction() as isize);
     }
@@ -656,6 +660,7 @@ fn settings_body_control(id: i32) -> bool {
         ID_BASIC_TITLE
             | ID_DEFAULT_CONTAINER
             | ID_CLOSE_TO_TRAY
+            | ID_AUTOSTART
             | ID_SHOW_ICONS
             | ID_PRIVACY
             | ID_LANGUAGE_LABEL
@@ -697,6 +702,7 @@ fn control_caption(id: i32) -> Option<&'static str> {
         ID_BASIC_TITLE => tr("基础配置", "General"),
         ID_DEFAULT_CONTAINER => tr("默认启用独立容器", "Use containers by default"),
         ID_CLOSE_TO_TRAY => tr("关闭至托盘", "Close to tray"),
+        ID_AUTOSTART => tr("开机自启", "Start with Windows"),
         ID_SHOW_ICONS => tr("展示图标", "Show icons"),
         ID_PRIVACY => tr("隐私模式", "Privacy mode"),
         ID_LANGUAGE_LABEL => tr("语言", "Language"),
@@ -714,15 +720,14 @@ fn control_caption(id: i32) -> Option<&'static str> {
 }
 
 unsafe fn set_button_selected(hwnd: HWND, selected: bool) {
-    let key = wide(BUTTON_SELECTED_PROP);
-    let current = !GetPropW(hwnd, key.as_ptr()).is_null();
+    let current = !GetPropW(hwnd, BUTTON_SELECTED_PROP).is_null();
     if current == selected {
         return;
     }
     if selected {
-        SetPropW(hwnd, key.as_ptr(), 1usize as HANDLE);
+        SetPropW(hwnd, BUTTON_SELECTED_PROP, 1usize as HANDLE);
     } else {
-        RemovePropW(hwnd, key.as_ptr());
+        RemovePropW(hwnd, BUTTON_SELECTED_PROP);
     }
     InvalidateRect(hwnd, null(), 0);
 }
@@ -730,7 +735,9 @@ unsafe fn set_button_selected(hwnd: HWND, selected: bool) {
 unsafe fn paint_chrome(hwnd: HWND) {
     let mut paint: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(hwnd, &mut paint);
-    if !dc.is_null() {
+    if !dc.is_null() && MINI_MODE.get() {
+        FillRect(dc, &paint.rcPaint, GetStockObject(WHITE_BRUSH));
+    } else if !dc.is_null() {
         let mut rect: RECT = zeroed();
         GetClientRect(hwnd, &mut rect);
         if let Some(buffer) = ui_theme::PaintBuffer::new(dc, paint.rcPaint) {
@@ -747,7 +754,7 @@ unsafe fn paint_chrome(hwnd: HWND) {
 
 unsafe fn draw_chrome(hwnd: HWND, dc: HDC, rect: &RECT) {
     FillRect(dc, rect, GetStockObject(WHITE_BRUSH));
-    if MINI_MODE.with(Cell::get) {
+    if MINI_MODE.get() {
         return;
     }
     let saved = SaveDC(dc);
@@ -906,6 +913,13 @@ fn target_slider_id() -> i32 {
     }
 }
 
+unsafe fn sync_slider_position(slider: HWND, position: u8) {
+    if SendMessageW(slider, TBM_GETPOS, 0, 0) != position as isize {
+        // 隐藏时也要更新原生手柄矩形，否则重新显示时数值和圆球位置不一致
+        SendMessageW(slider, TBM_SETPOS, 1, position as isize);
+    }
+}
+
 unsafe fn in_transparency_controls(parent: HWND, point: POINT) -> bool {
     let padding = pixel(4, GetDpiForWindow(parent).max(96));
     let self_slider = GetDlgItem(parent, ID_SELF_SLIDER);
@@ -1059,21 +1073,6 @@ unsafe fn show_popup(hwnd: HWND, request: &PopupRequest) -> Result<u32, String> 
         return compact_menu::show(hwnd, &items, point, &disabled, &icons);
     }
     compact_menu::show(hwnd, &items, point, &[], &[])
-}
-
-unsafe fn set_list_cell(list: HWND, row: i32, column: i32, value: &str) {
-    let mut text = wide(value);
-    let item = LVITEMW {
-        iSubItem: column,
-        pszText: text.as_mut_ptr(),
-        ..zeroed()
-    };
-    SendMessageW(
-        list,
-        LVM_SETITEMTEXTW,
-        row as usize,
-        &item as *const LVITEMW as isize,
-    );
 }
 
 fn minimum_list_columns(width: i32, dpi: u32) -> [i32; 3] {
@@ -1390,7 +1389,11 @@ impl Drop for MutexHandle {
 pub fn run() -> Result<(), String> {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let smoke = std::env::args_os().skip(1).any(|arg| arg == "--smoke-test");
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let smoke = args.iter().any(|arg| arg == "--smoke-test");
+        let at_login = args
+            .iter()
+            .any(|arg| arg == autostart::ARGUMENT || arg == autostart::LEGACY_ARGUMENT);
         if smoke
             && !std::env::var_os("APPDATA")
                 .map(std::path::PathBuf::from)
@@ -1417,12 +1420,12 @@ pub fn run() -> Result<(), String> {
         let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
         let _mutex = MutexHandle(mutex);
         if already_running {
-            if smoke
-                || std::env::args_os()
-                    .skip(1)
-                    .any(|arg| arg == "--require-new-instance")
-            {
+            if smoke || args.iter().any(|arg| arg == "--require-new-instance") {
                 std::process::exit(ERROR_ALREADY_EXISTS as i32);
+            }
+            // 登录时若用户已手动打开 Trans，避免重复唤起或切换界面
+            if at_login {
+                return Ok(());
             }
             let existing = FindWindowW(name.as_ptr(), null());
             if !existing.is_null() {
@@ -1481,7 +1484,7 @@ pub fn run() -> Result<(), String> {
             ));
         }
 
-        let state = Box::new(RefCell::new(App::new()));
+        let state = Box::new(RefCell::new(App::new(smoke, Settings::load())));
         let mini = state.borrow().mini_mode;
         let horizontal = state.borrow().mini_horizontal;
         let already_vertical = state.borrow().settings.mini_vertical_layout;
@@ -1586,7 +1589,7 @@ pub fn run() -> Result<(), String> {
             }
         }
         state.borrow_mut().remember_main_window_geometry();
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, if at_login { SW_SHOWNOACTIVATE } else { SW_SHOW });
         UpdateWindow(hwnd);
 
         let mut message: MSG = zeroed();
@@ -1686,6 +1689,7 @@ struct Control {
 struct ControlTooltip {
     hwnd: HWND,
     _text: Vec<u16>,
+    active: Cell<Option<bool>>,
 }
 
 impl ControlTooltip {
@@ -1721,10 +1725,17 @@ impl ControlTooltip {
             return None;
         }
         SendMessageW(hwnd, TTM_SETDELAYTIME, TTDT_INITIAL as usize, 500);
-        Some(Self { hwnd, _text: text })
+        Some(Self {
+            hwnd,
+            _text: text,
+            active: Cell::new(None),
+        })
     }
 
     unsafe fn set_active(&self, active: bool) {
+        if self.active.replace(Some(active)) == Some(active) {
+            return;
+        }
         if !active {
             SendMessageW(self.hwnd, TTM_POP, 0, 0);
         }
@@ -1811,6 +1822,7 @@ struct App {
     pending_mini_activation: Option<(WindowInfo, usize)>,
     mini_list: Option<crate::mini_list::MiniList>,
     settings_page: bool,
+    smoke: bool,
     settings_panel: Option<SettingsPanel>,
     self_transparency: u8,
     startup_warning: Option<String>,
@@ -1822,8 +1834,8 @@ struct App {
 }
 
 impl App {
-    fn new() -> Self {
-        let (settings, startup_warning) = match Settings::load() {
+    fn new(smoke: bool, settings: Result<Settings, String>) -> Self {
+        let (settings, startup_warning) = match settings {
             Ok(settings) => (settings, None),
             Err(error) => (Settings::default(), Some(error)),
         };
@@ -1877,6 +1889,7 @@ impl App {
             mini_list: None,
             settings,
             settings_page: false,
+            smoke,
             settings_panel: None,
             self_transparency: 0,
             startup_warning,
@@ -2175,6 +2188,12 @@ impl App {
             "BUTTON",
             "关闭至托盘",
             ID_CLOSE_TO_TRAY,
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        )?;
+        self.add(
+            "BUTTON",
+            "",
+            ID_AUTOSTART,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         )?;
         self.add(
@@ -2478,7 +2497,6 @@ impl App {
         }
         self.layout();
         self.refresh();
-        self.refresh_changed_list(true);
         self.update_page_visibility();
         self.set_self_transparency(self.settings.self_transparency, false);
         self.update_enabled();
@@ -2811,9 +2829,10 @@ impl App {
             (ID_LANGUAGE_LABEL, 12, 54, 64, 20),
             (ID_LANGUAGE, 80, 48, body_width - 92, 120),
             (ID_DEFAULT_CONTAINER, 12, 92, body_width - 24, 24),
-            (ID_CLOSE_TO_TRAY, 12, 128, body_width - 24, 24),
-            (ID_SHOW_ICONS, 12, 164, body_width - 24, 24),
-            (ID_PRIVACY, 12, 200, body_width - 24, 24),
+            (ID_CLOSE_TO_TRAY, 12, 121, body_width - 24, 24),
+            (ID_AUTOSTART, 12, 150, body_width - 24, 24),
+            (ID_SHOW_ICONS, 12, 179, body_width - 24, 24),
+            (ID_PRIVACY, 12, 208, body_width - 24, 24),
             (
                 ID_HOTKEY_TITLE,
                 0,
@@ -2875,19 +2894,17 @@ impl App {
                 32,
             ));
         }
-        let mut positions: Vec<_> = positions
+        let body_positions: Vec<_> = positions
             .into_iter()
             .filter_map(|(id, x, y, width, height)| {
                 let control = self.controls.iter().find(|control| control.id == id)?;
                 let mut bounds = [
                     pixel(x, dpi),
-                    pixel(y, dpi),
+                    pixel(y, dpi) - scroll_offset,
                     pixel(width, dpi),
                     pixel(height, dpi),
                 ];
-                if settings_body_control(id) {
-                    bounds[1] -= scroll_offset;
-                }
+                debug_assert!(settings_body_control(id));
                 if id == ID_HOTKEY_ENABLED {
                     bounds[0] = settings_action_right - bounds[2];
                 }
@@ -2895,18 +2912,16 @@ impl App {
                 (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
             })
             .collect();
-        for (id, bounds) in root_bounds.into_iter().chain(main_footer_bounds(rect, dpi)) {
-            if let Some(control) = self.controls.iter().find(|control| control.id == id) {
-                if control.bounds != Some(bounds) {
-                    positions.push((control.hwnd, bounds));
-                }
-            }
-        }
         // 两种父窗口分别批量布局，避免跨父窗口的 DeferWindowPos 批次失败
-        let (body_positions, root_positions): (Vec<_>, Vec<_>) = positions
-            .iter()
-            .copied()
-            .partition(|(hwnd, _)| GetParent(*hwnd) == panel.hwnd());
+        let root_positions: Vec<_> = root_bounds
+            .into_iter()
+            .chain(main_footer_bounds(rect, dpi))
+            .filter_map(|(id, bounds)| {
+                debug_assert!(!settings_body_control(id));
+                let control = self.controls.iter().find(|control| control.id == id)?;
+                (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
+            })
+            .collect();
         let root_positioned = position_controls(&root_positions);
         let slider_aligned = root_positioned
             && ui_theme::align_horizontal_trackbar(
@@ -2919,7 +2934,7 @@ impl App {
             panel.commit_layout(scroll_offset);
         }
         if panel_positioned && root_positioned && slider_aligned && body_positioned {
-            for (hwnd, bounds) in positions {
+            for (hwnd, bounds) in body_positions.into_iter().chain(root_positions) {
                 if let Some(control) = self
                     .controls
                     .iter_mut()
@@ -3267,9 +3282,23 @@ impl App {
         self.window_query.clear();
         self.layout_size = None;
         self.sync_mini_button();
+        if !previous_mini && mini {
+            // 迷你模式不使用搜索框，释放候选标题和原生下拉列表
+            self.windows = Vec::new();
+            WINDOW_OPTIONS.set(Vec::new());
+            set_combo_updating(true);
+            SendMessageW(self.control(ID_WINDOWS), CB_RESETCONTENT, 0, 0);
+            set_combo_updating(false);
+        }
         self.update_page_visibility();
         self.layout();
         self.refresh_changed_list(false);
+        if !previous_mini && mini {
+            // 先清理已关闭的窗口，再为当前列表读取隐私名称和图标
+            self.sync_mini_list();
+        } else if previous_mini && !mini {
+            self.refresh_window_options();
+        }
         self.update_mini_view();
         self.update_enabled();
         SetFocus(self.control(
@@ -3331,17 +3360,15 @@ impl App {
         if !self.mini_mode {
             return;
         }
-        let entries = self
-            .changed_windows
-            .clone()
-            .into_iter()
-            .map(|row| {
-                let title = self.display_name(&row.window, row.token);
+        let entries = (0..self.changed_windows.len())
+            .map(|index| {
+                let title = self.display_name(index);
+                let row = &self.changed_windows[index];
                 let image = self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
                     icons.icon_index(&row.window, row.token)
                 });
                 crate::mini_list::Entry {
-                    window: row.window,
+                    identity: row.window.identity(),
                     token: row.token,
                     title,
                     transparency: row.transparency,
@@ -3356,21 +3383,22 @@ impl App {
         }
     }
 
+    fn mini_detail_index(&self) -> Option<usize> {
+        let (window, token) = self.mini_detail.as_ref()?;
+        if !self.selected_valid || !same_window(self.selected.as_ref()?, window) {
+            return None;
+        }
+        self.changed_windows
+            .iter()
+            .position(|row| row.matches(window, *token))
+    }
+
     unsafe fn update_mini_view(&mut self) {
         if !self.mini_mode {
             return;
         }
-        let invalid = self.mini_detail.as_ref().is_some_and(|(window, token)| {
-            !self.selected_valid
-                || !self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|selected| same_window(selected, window))
-                || !self
-                    .changed_windows
-                    .iter()
-                    .any(|row| row.token == *token && same_window(&row.window, window))
-        });
+        let detail = self.mini_detail_index();
+        let invalid = self.mini_detail.is_some() && detail.is_none();
         if invalid {
             if GetCapture() == self.control(target_slider_id()) {
                 ReleaseCapture();
@@ -3379,20 +3407,9 @@ impl App {
             self.pending_mini_activation = None;
             self.layout_size = None;
         }
-        let detail = self
-            .mini_detail
-            .as_ref()
-            .and_then(|(window, token)| {
-                self.changed_windows
-                    .iter()
-                    .find(|row| row.token == *token && same_window(&row.window, window))
-            })
-            .cloned();
-        let title = if let Some(row) = detail {
-            self.display_name(&row.window, row.token)
-        } else {
-            String::new()
-        };
+        let title = detail
+            .map(|index| self.display_name(index))
+            .unwrap_or_default();
         set_text(self.control(ID_MINI_TITLE), &title);
         let focused = GetFocus();
         self.update_page_visibility();
@@ -3438,7 +3455,7 @@ impl App {
         let Some(row) = self
             .changed_windows
             .iter()
-            .find(|row| row.token == token && same_window(&row.window, window))
+            .find(|row| row.matches(window, token))
         else {
             return;
         };
@@ -3450,15 +3467,20 @@ impl App {
         }
     }
 
+    fn mini_row(&self, index: usize) -> Option<&ChangedWindowInfo> {
+        let entry = self.mini_list.as_ref()?.entry(index)?;
+        self.changed_windows
+            .get(index)
+            .filter(|row| row.token == entry.token && row.window.identity() == entry.identity)
+    }
+
     unsafe fn queue_mini_selection(&mut self, index: i32) {
         if !self.mini_mode || self.mini_detail.is_some() || self.picking || index < 0 {
             return;
         }
         self.pending_mini_selection = self
-            .mini_list
-            .as_ref()
-            .and_then(|list| list.entry(index as usize))
-            .map(|entry| (entry.window.clone(), entry.token));
+            .mini_row(index as usize)
+            .map(|row| (row.window.clone(), row.token));
         if self.pending_mini_selection.is_some() {
             post(self.hwnd, EVENT_MINI_SELECT, next_interaction() as isize);
         }
@@ -3542,8 +3564,10 @@ impl App {
                     ID_SELF_LABEL => !self.settings_page,
                     ID_SETTINGS_TITLE..=ID_HOTKEY_ENABLED => self.settings_page,
                     ID_BASIC_TITLE | ID_PRESETS_TITLE | ID_PRESETS_SAVE | ID_LANGUAGE_LABEL
-                    | ID_LANGUAGE | ID_DEFAULT_CONTAINER | ID_VERSION_TITLE | ID_VERSION
-                    | ID_VERSION_LABEL | ID_PROJECT_LABEL | ID_PROJECT_LINK => self.settings_page,
+                    | ID_LANGUAGE | ID_DEFAULT_CONTAINER | ID_AUTOSTART | ID_VERSION_TITLE
+                    | ID_VERSION | ID_VERSION_LABEL | ID_PROJECT_LABEL | ID_PROJECT_LINK => {
+                        self.settings_page
+                    }
                     id if (ID_PRESET_LABEL..ID_PRESET_LABEL + 5).contains(&id)
                         || (ID_PRESET_INPUT..ID_PRESET_INPUT + 5).contains(&id) =>
                     {
@@ -3574,7 +3598,9 @@ impl App {
             self.layout_size = None;
         }
         self.settings_page = settings;
-        if !settings {
+        if settings {
+            self.sync_autostart(None);
+        } else {
             self.refresh_managed_windows();
         }
         self.layout();
@@ -3748,9 +3774,10 @@ impl App {
         self.settings = settings;
         set_language(language);
         self.apply_language_text();
-        for (index, row) in self.changed_windows.clone().into_iter().enumerate() {
-            let title = self.display_name(&row.window, row.token);
-            set_list_cell(self.control(ID_CHANGED_LIST), index as i32, 0, &title);
+        self.sync_autostart(None);
+        for index in 0..self.changed_windows.len() {
+            let title = self.display_name(index);
+            set_list_cell(self.control(ID_CHANGED_LIST), index, 0, &title);
         }
         if let Some(window) = &self.selected {
             set_text(self.control(ID_TARGET), &display_title(window));
@@ -3841,19 +3868,19 @@ impl App {
         Ok(())
     }
 
-    unsafe fn display_name(&mut self, window: &WindowInfo, token: usize) -> String {
+    unsafe fn display_name(&mut self, index: usize) -> String {
+        let row = &self.changed_windows[index];
         if !self.settings.privacy_mode {
-            return if window.title.trim().is_empty() {
-                tr("无标题窗口", "Untitled window").into()
-            } else {
-                window.title.replace(['\r', '\n', '\t'], " ")
-            };
+            return display_title(&row.window).into_owned();
         }
         let name = (|| {
             if self.privacy_names.is_none() {
                 self.privacy_names = Some(PrivacyNames::new()?);
             }
-            self.privacy_names.as_mut().unwrap().title(window, token)
+            self.privacy_names
+                .as_mut()
+                .unwrap()
+                .title(&row.window, row.token)
         })();
         match name {
             Ok(name) => name,
@@ -3884,6 +3911,37 @@ impl App {
 
     unsafe fn checked(&self, id: i32) -> bool {
         SendMessageW(self.control(id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize
+    }
+
+    unsafe fn sync_autostart(&mut self, requested: Option<bool>) {
+        let control = self.control(ID_AUTOSTART);
+        // 隔离实例使用单独的配置目录，但登录启动项仍由同一 Windows 用户共享
+        if self.smoke {
+            EnableWindow(control, 0);
+            return;
+        }
+        // 变更后以 Windows 登记状态为准，失败时也回读，避免勾选状态失真
+        let change = requested.map(autostart::set_enabled).transpose();
+        let state = match autostart::state() {
+            Ok(state) => state,
+            Err(error) => {
+                self.set_checked(ID_AUTOSTART, false);
+                EnableWindow(control, 0);
+                self.report_error(&error);
+                return;
+            }
+        };
+        let caption = if state == autostart::State::OtherLocation {
+            tr("开机自启（旧路径）", "Start with Windows (old path)")
+        } else {
+            control_caption(ID_AUTOSTART).unwrap()
+        };
+        set_text(control, caption);
+        self.set_checked(ID_AUTOSTART, state != autostart::State::Disabled);
+        EnableWindow(control, 1);
+        if let Err(error) = change {
+            self.report_error(&error);
+        }
     }
 
     unsafe fn set_display_option(&mut self, id: i32) {
@@ -4059,20 +4117,11 @@ impl App {
             }
         }
         let slider = self.control(ID_SELF_SLIDER);
-        let slider_visible = IsWindowVisible(slider) != 0;
-        SendMessageW(
-            slider,
-            TBM_SETPOS,
-            slider_visible as usize,
-            self.self_transparency as isize,
-        );
-        set_text(
+        sync_slider_position(slider, self.self_transparency);
+        SetWindowTextW(
             self.control(ID_SELF_LABEL),
-            &format!("{}%", self.self_transparency),
+            percent_text(self.self_transparency).as_ptr(),
         );
-        if slider_visible {
-            InvalidateRect(slider, null(), 0);
-        }
         if save && self.settings.self_transparency != self.self_transparency {
             if let Err(error) = self.save_current_settings() {
                 self.report_error(&format!(
@@ -4237,7 +4286,7 @@ impl App {
         }
         if EXIT_PENDING.get() && !crate::window_topmost::has_pending_requests() {
             // 失败记录留给用户重试，完成通知不能重新发起一轮恢复
-            if self.controller.changed_count() == 0 {
+            if !self.controller.has_changed_windows() {
                 // 等待后台恢复期间窗口仍可移动或缩放
                 let _ = self.save_current_settings();
                 self.finish_exit();
@@ -4331,15 +4380,7 @@ impl App {
             return;
         }
         let window = if mini_list {
-            self.mini_list
-                .as_ref()
-                .and_then(|list| list.entry(index as usize))
-                .filter(|entry| {
-                    self.changed_windows.iter().any(|row| {
-                        row.token == entry.token && same_window(&row.window, &entry.window)
-                    })
-                })
-                .map(|entry| entry.window.clone())
+            self.mini_row(index as usize).map(|row| row.window.clone())
         } else {
             self.changed_windows
                 .get(index as usize)
@@ -4473,7 +4514,7 @@ impl App {
         EnableWindow(self.control(ID_RESTORE), (changed && interactive) as i32);
         EnableWindow(
             self.control(ID_RESTORE_ALL),
-            (!EXIT_PENDING.get() && self.controller.changed_count() > 0) as i32,
+            (!EXIT_PENDING.get() && self.controller.has_changed_windows()) as i32,
         );
         SendMessageW(self.control(ID_PICK), BM_SETSTATE, self.picking as usize, 0);
         self.sync_tooltip_visibility();
@@ -4624,6 +4665,26 @@ impl App {
         self.refresh_changed_list_display(force);
     }
 
+    // 仅在行身份和令牌已核对后调用，写入失败交给完整刷新重建
+    unsafe fn write_row_percent(&mut self, index: usize) -> bool {
+        let percent = self.changed_windows[index].transparency;
+        if !set_list_percent(self.control(ID_CHANGED_LIST), index, percent) {
+            self.changed_list_dirty = true;
+            return false;
+        }
+        if self.mini_mode {
+            let synced = self.mini_row(index).is_some()
+                && self
+                    .mini_list
+                    .as_mut()
+                    .is_some_and(|list| list.update_percent(index, percent));
+            if !synced {
+                self.sync_mini_list();
+            }
+        }
+        true
+    }
+
     unsafe fn refresh_changed_list_display(&mut self, force: bool) {
         let rows = self.controller.changed_windows();
         // 显示刷新不触发容器同步，普通模式补检结束时也不带动容器维护
@@ -4644,27 +4705,108 @@ impl App {
             self.update_mini_view();
         }
         let same_order = rows.len() == self.changed_windows.len()
-            && rows.iter().zip(&self.changed_windows).all(|(left, right)| {
-                same_window(&left.window, &right.window) && left.token == right.token
+            && rows
+                .iter()
+                .zip(&self.changed_windows)
+                .all(|(left, right)| left.matches(&right.window, right.token));
+        let badges_changed = !same_order
+            || rows.iter().zip(&self.changed_windows).any(|(left, right)| {
+                left.taskbar_hidden != right.taskbar_hidden
+                    || left.container_mode != right.container_mode
+                    || left.topmost != right.topmost
             });
-        let unchanged = same_order
-            && rows.iter().zip(&self.changed_windows).all(|(left, right)| {
-                left.window.title == right.window.title
-                    && left.transparency == right.transparency
-                    && left.taskbar_hidden == right.taskbar_hidden
-                    && left.container_mode == right.container_mode
-                    && left.topmost == right.topmost
-            });
-        if !force && unchanged && !self.changed_list_dirty {
-            self.sync_mini_list();
-            self.update_mini_view();
-            return;
+        let previous = std::mem::replace(&mut self.changed_windows, rows);
+        if badges_changed {
+            ui_theme::set_window_badges(self.changed_windows.iter().map(|row| {
+                (
+                    row.window.hwnd as usize,
+                    ui_theme::WindowBadges {
+                        hidden: row.taskbar_hidden,
+                        topmost: row.topmost,
+                        container: row.container_mode,
+                    },
+                )
+            }));
         }
-        let mut rebuild = force || self.changed_list_dirty || !same_order;
+        if !force && !self.changed_list_dirty && same_order {
+            let mut names_changed = false;
+            for (index, old) in previous.iter().enumerate() {
+                let percent = self.changed_windows[index].transparency;
+                if old.transparency != percent {
+                    if !self.write_row_percent(index) {
+                        break;
+                    }
+                    if percent != self.last_percent
+                        && self
+                            .selected
+                            .as_ref()
+                            .is_some_and(|selected| same_window(selected, &old.window))
+                        && !self.picking
+                        && GetCapture() != self.control(target_slider_id())
+                    {
+                        self.show_percent(percent);
+                    }
+                }
+                if old.window.title != self.changed_windows[index].window.title {
+                    names_changed = true;
+                    let title = self.display_name(index);
+                    if !set_list_cell(self.control(ID_CHANGED_LIST), index, 0, &title) {
+                        self.changed_list_dirty = true;
+                        break;
+                    }
+                }
+            }
+            if !self.changed_list_dirty && !names_changed && !badges_changed {
+                if self.mini_mode && self.mini_list.as_ref().is_some_and(|list| list.dirty()) {
+                    self.sync_mini_list();
+                }
+                return;
+            }
+        }
+        if force || self.changed_list_dirty || !same_order {
+            self.rebuild_changed_list(&previous);
+        } else if badges_changed {
+            InvalidateRect(self.control(ID_CHANGED_LIST), null(), 1);
+        }
+        drop(previous);
+        let target = self.control(ID_TARGET);
+        if let Some(selected) = &mut self.selected {
+            let row = self
+                .changed_windows
+                .iter()
+                .find(|row| same_window(&row.window, selected));
+            let percent = if let Some(row) = row {
+                selected.title.clone_from(&row.window.title);
+                Some(row.transparency)
+            } else {
+                // 恢复完成会移除管理记录，但当前选择可能仍有效
+                self.controller.transparency_of(selected).ok()
+            };
+            set_text(target, &display_title(selected));
+            if let Some(percent) = percent {
+                if row.is_none()
+                    || (!self.picking
+                        && GetCapture() != self.control(ID_SLIDER)
+                        && GetCapture() != self.control(ID_MINI_SLIDER))
+                {
+                    self.show_percent(percent);
+                }
+            }
+        }
+        self.update_enabled();
+        self.sync_mini_list();
+        self.update_mini_view();
+        if !same_order {
+            self.rebuild_window_options(false);
+        }
+    }
+
+    unsafe fn rebuild_changed_list(&mut self, previous: &[ChangedWindowInfo]) {
         let list = self.control(ID_CHANGED_LIST);
         let top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-        let top_window = self.changed_windows.get(top).map(|row| row.window.clone());
-        if !self.settings.show_icons || force || self.changed_list_dirty {
+        let top_window = previous.get(top);
+        let need_icons = self.settings.show_icons && !self.changed_windows.is_empty();
+        if self.icons.is_some() && (!need_icons || self.changed_list_dirty) {
             SendMessageW(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, 0);
             SendMessageW(
                 self.control(ID_MINI_LIST),
@@ -4674,10 +4816,9 @@ impl App {
             );
             self.icons = None;
         }
-        if self.settings.show_icons && self.icons.is_none() {
+        if need_icons && self.icons.is_none() {
             match IconList::new(self.dpi.max(96)) {
                 Ok(icons) => {
-                    rebuild = true;
                     SendMessageW(
                         list,
                         LVM_SETIMAGELIST,
@@ -4695,26 +4836,13 @@ impl App {
                 Err(error) => self.report_error(&error),
             }
         }
-        self.changed_windows = rows;
         self.changed_list_dirty = false;
-        ui_theme::set_window_badges(self.changed_windows.iter().map(|row| {
-            (
-                row.window.hwnd as usize,
-                ui_theme::WindowBadges {
-                    hidden: row.taskbar_hidden,
-                    topmost: row.topmost,
-                    container: row.container_mode,
-                },
-            )
-        }));
         // 只暂停可见列表，WM_SETREDRAW(TRUE) 会使隐藏的设置页列表重新可见
         let suspend_redraw = GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         if suspend_redraw {
             SendMessageW(list, WM_SETREDRAW, 0, 0);
         }
-        if rebuild {
-            SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-        }
+        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
         if let Some(icons) = &mut self.icons {
             icons.sync(
                 self.changed_windows
@@ -4723,49 +4851,42 @@ impl App {
             );
         }
         for index in 0..self.changed_windows.len() {
-            let row = self.changed_windows[index].clone();
-            let title = self.display_name(&row.window, row.token);
-            if rebuild {
-                let mut text = wide(&title);
-                let item = LVITEMW {
-                    mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | LVIF_INDENT,
-                    iItem: index as i32,
-                    pszText: text.as_mut_ptr(),
-                    lParam: row.window.hwnd as isize,
-                    iImage: self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
-                        icons.icon_index(&row.window, row.token)
-                    }),
-                    iIndent: 0,
-                    ..zeroed()
-                };
-                let inserted =
-                    SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const LVITEMW as isize);
-                if inserted != index as isize {
-                    // 行插入失败时清空显示，避免视觉行与窗口身份映射错位
-                    self.changed_list_dirty = true;
-                    SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-                    self.report_error(tr(
-                        "无法更新窗口列表，请点击刷新重试",
-                        "Cannot update the window list; click Refresh to try again",
-                    ));
-                    break;
-                }
-            } else {
-                // 标题和透明度原位更新，保留当前选择与滚动位置
-                set_list_cell(list, index as i32, 0, &title);
+            let mut text = wide(&self.display_name(index));
+            let row = &self.changed_windows[index];
+            let item = LVITEMW {
+                mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | LVIF_INDENT,
+                iItem: index as i32,
+                pszText: text.as_mut_ptr(),
+                lParam: row.window.hwnd as isize,
+                iImage: self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
+                    icons.icon_index(&row.window, row.token)
+                }),
+                iIndent: 0,
+                ..zeroed()
+            };
+            let inserted = SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const LVITEMW as isize);
+            if inserted != index as isize
+                || !set_list_cell(list, index, 2, &row.window.process_id.to_string())
+                || !set_list_percent(list, index, row.transparency)
+            {
+                // 整行写入成功后才允许按行操作，失败时清空显示并提示重试
+                self.changed_list_dirty = true;
+                SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+                self.report_error(tr(
+                    "无法更新窗口列表，请点击刷新重试",
+                    "Cannot update the window list; click Refresh to try again",
+                ));
+                break;
             }
-            set_list_cell(list, index as i32, 1, &format!("{}%", row.transparency));
-            set_list_cell(list, index as i32, 2, &row.window.process_id.to_string());
         }
-        if rebuild && !self.changed_list_dirty {
+        if !self.changed_list_dirty {
             self.sync_changed_selection();
             if !self.changed_windows.is_empty() {
                 let target_top = top_window
-                    .as_ref()
-                    .and_then(|window| {
+                    .and_then(|anchor| {
                         self.changed_windows
                             .iter()
-                            .position(|row| same_window(&row.window, window))
+                            .position(|row| row.matches(&anchor.window, anchor.token))
                     })
                     .unwrap_or_else(|| top.min(self.changed_windows.len() - 1));
                 let mut bounds = RECT {
@@ -4788,7 +4909,6 @@ impl App {
             SendMessageW(list, WM_SETREDRAW, 1, 0);
             fit_list_columns(list);
         }
-        InvalidateRect(list, null(), 1);
         set_text(
             self.control(ID_CHANGED_TITLE),
             &format!(
@@ -4797,36 +4917,7 @@ impl App {
                 self.changed_windows.len()
             ),
         );
-        if let Some(selected) = &mut self.selected {
-            let row = self
-                .changed_windows
-                .iter()
-                .find(|row| same_window(&row.window, selected));
-            let percent = if let Some(row) = row {
-                selected.title = row.window.title.clone();
-                Some(row.transparency)
-            } else {
-                // 恢复完成会移除管理记录，但当前选择可能仍有效
-                self.controller.transparency_of(selected).ok()
-            };
-            let title = display_title(selected);
-            set_text(self.control(ID_TARGET), &title);
-            if let Some(percent) = percent {
-                if row.is_none()
-                    || (!self.picking
-                        && GetCapture() != self.control(ID_SLIDER)
-                        && GetCapture() != self.control(ID_MINI_SLIDER))
-                {
-                    self.show_percent(percent);
-                }
-            }
-        }
-        self.update_enabled();
-        self.sync_mini_list();
-        self.update_mini_view();
-        if !same_order {
-            self.rebuild_window_options(false);
-        }
+        InvalidateRect(list, null(), 1);
     }
 
     unsafe fn refresh(&mut self) {
@@ -4842,16 +4933,22 @@ impl App {
                 .filter(|current| same_window(current, &selected));
             self.select(current, false);
         }
-        self.windows = window_control::enumerate_windows();
-        self.rebuild_window_options(false);
+        self.refresh_window_options();
         self.sync_changed_selection();
     }
 
+    unsafe fn refresh_window_options(&mut self) {
+        if !self.mini_mode {
+            self.windows = window_control::enumerate_windows();
+            self.rebuild_window_options(false);
+        }
+    }
+
     unsafe fn rebuild_window_options(&mut self, open: bool) {
-        if search_composing() {
+        if self.mini_mode || search_composing() {
             return;
         }
-        let mut options = filter_windows(
+        let candidates = filter_windows(
             &self.windows,
             &self.changed_windows,
             &self.window_query,
@@ -4869,23 +4966,40 @@ impl App {
         );
         set_combo_updating(true);
         SendMessageW(combo, CB_RESETCONTENT, 0, 0);
-        for (index, window) in options.iter().enumerate() {
-            let label = format!("{}  ·  PID {}", display_title(window), window.process_id);
-            let inserted = SendMessageW(combo, CB_ADDSTRING, 0, wide(&label).as_ptr() as isize);
-            if inserted != index as isize {
+        let mut options = WINDOW_OPTIONS.take();
+        options.clear();
+        let mut failed = false;
+        let mut label = String::new();
+        let mut text = Vec::new();
+        for window in candidates {
+            label.clear();
+            let _ = write!(
+                label,
+                "{}  ·  PID {}",
+                display_title(window),
+                window.process_id
+            );
+            text.clear();
+            text.extend(label.encode_utf16().chain([0]));
+            let inserted = SendMessageW(combo, CB_ADDSTRING, 0, text.as_ptr() as isize);
+            if inserted != options.len() as isize {
                 SendMessageW(combo, CB_RESETCONTENT, 0, 0);
                 options.clear();
-                self.report_error(tr(
-                    "无法更新窗口候选项，请点击刷新重试",
-                    "Cannot update the available windows; click Refresh to try again",
-                ));
+                failed = true;
                 break;
             }
+            options.push(window.identity());
+        }
+        if failed {
+            self.report_error(tr(
+                "无法更新窗口候选项，请点击刷新重试",
+                "Cannot update the available windows; click Refresh to try again",
+            ));
         }
         SendMessageW(combo, CB_SETCURSEL, usize::MAX, 0);
         set_text(combo, &self.window_query);
         let has_options = !options.is_empty();
-        WINDOW_OPTIONS.with(|current| *current.borrow_mut() = options);
+        WINDOW_OPTIONS.set(options);
         let focused = GetFocus() == self.combo_edit || GetFocus() == combo;
         if focused && (open || dropped) && has_options && !self.settings_page && !self.picking {
             SendMessageW(combo, CB_SHOWDROPDOWN, 1, 0);
@@ -4905,9 +5019,7 @@ impl App {
         self.pending_changed_selection = None;
         self.pending_changed_activation = None;
         self.pending_mini_activation = None;
-        WINDOW_CHOICE.with(|pending| {
-            pending.borrow_mut().take();
-        });
+        WINDOW_CHOICE.set(None);
         self.window_query.clear();
         set_combo_updating(true);
         SendMessageW(self.control(ID_WINDOWS), CB_SHOWDROPDOWN, 0, 0);
@@ -4977,45 +5089,60 @@ impl App {
 
     unsafe fn show_percent(&mut self, percent: u8) {
         self.last_percent = percent;
-        SendMessageW(self.control(ID_SLIDER), TBM_SETPOS, 1, percent as isize);
-        SendMessageW(
-            self.control(ID_MINI_SLIDER),
-            TBM_SETPOS,
-            1,
-            (100 - percent) as isize,
-        );
-        set_text(self.control(ID_VALUE), &format!("{percent}%"));
+        for (id, position) in [(ID_SLIDER, percent), (ID_MINI_SLIDER, 100 - percent)] {
+            sync_slider_position(self.control(id), position);
+        }
+        SetWindowTextW(self.control(ID_VALUE), percent_text(percent).as_ptr());
         for (index, preset) in self.settings.preset_levels.iter().enumerate() {
             set_button_selected(
                 self.control(ID_PRESET + index as i32),
                 self.selected_valid && percent == *preset,
             );
         }
-        InvalidateRect(self.control(ID_SLIDER), null(), 0);
     }
 
-    unsafe fn apply_percent(&mut self, percent: u8) {
-        let Some(window) = self.selected.clone() else {
+    unsafe fn apply_percent(&mut self, percent: u8, tracking: bool) {
+        let Some(window) = self.selected.as_ref() else {
             return;
         };
         if self.picking || !self.selected_valid {
             return;
         }
-        match self.controller.apply(&window, percent) {
-            Ok(()) => {
+        match self.controller.apply(window, percent) {
+            Ok((token, was_maintained)) => {
+                // 拖动中只写已登记的同一行，首次启用维护和结束拖动时核对全部窗口
+                let preview = tracking
+                    && was_maintained
+                    && !self.changed_list_dirty
+                    && GetCapture() == self.control(target_slider_id());
+                let index = if preview {
+                    self.changed_windows
+                        .iter()
+                        .position(|row| row.matches(window, token))
+                } else {
+                    None
+                };
                 self.show_percent(percent);
+                if let Some(index) = index {
+                    if self.changed_windows[index].transparency == percent {
+                        return;
+                    }
+                    self.changed_windows[index].transparency = percent;
+                    if self.write_row_percent(index) {
+                        return;
+                    }
+                }
             }
             Err(message) => {
                 let previous = self
                     .controller
-                    .transparency_of(&window)
+                    .transparency_of(window)
                     .unwrap_or(self.last_percent);
                 self.show_percent(previous);
                 self.report_error(&message);
             }
         }
         self.refresh_changed_list(false);
-        self.update_enabled();
     }
 
     unsafe fn restore_all(&mut self) -> bool {
@@ -5038,9 +5165,7 @@ impl App {
     unsafe fn cancel_picker(&mut self) {
         release_picker_capture(self.hwnd);
         next_picker_version();
-        if let Some(overlay) = &mut self.picker_overlay {
-            overlay.hide();
-        }
+        self.picker_overlay = None;
         self.picker_warning = None;
         PICK_FINISH.with(|pending| {
             pending.borrow_mut().take();
@@ -5129,7 +5254,9 @@ impl App {
                 self.layout();
             }
             EVENT_WINDOW_SEARCH
-                if parameter as usize == search_version() && !search_composing() =>
+                if parameter as usize == search_version()
+                    && !search_composing()
+                    && !self.mini_mode =>
             {
                 if let Some(request) = SEARCH_REQUEST.with(|request| request.borrow_mut().take()) {
                     if let Some(query) = request.query {
@@ -5146,23 +5273,23 @@ impl App {
                     && !self.picking
                     && !self.settings_page =>
             {
-                if let Some(requested) = WINDOW_CHOICE.with(|pending| pending.borrow_mut().take()) {
+                if let Some(requested) = WINDOW_CHOICE.take() {
                     invalidate_window_search();
                     let current = self
                         .changed_windows
                         .iter()
-                        .find(|row| same_window(&row.window, &requested))
+                        .find(|row| row.window.identity() == requested)
                         .map(|row| row.window.clone())
                         .or_else(|| {
-                            window_control::describe_window(requested.hwnd)
-                                .filter(|current| same_window(current, &requested))
+                            window_control::describe_window(requested.0)
+                                .filter(|current| current.identity() == requested)
                         });
                     self.window_query.clear();
                     set_combo_updating(true);
                     SendMessageW(self.control(ID_WINDOWS), CB_SHOWDROPDOWN, 0, 0);
                     set_combo_updating(false);
                     self.select(current, true);
-                    self.refresh();
+                    self.refresh_window_options();
                 }
             }
             EVENT_CLEAR_SELECTION
@@ -5220,7 +5347,7 @@ impl App {
                         .map(|row| row.window.clone());
                     if let Some(selected) = selected {
                         self.select(Some(selected), true);
-                        self.refresh();
+                        self.refresh_window_options();
                     }
                 }
             }
@@ -5233,14 +5360,14 @@ impl App {
             {
                 if let Some((requested, token)) = self.pending_mini_selection.take() {
                     self.refresh_changed_list(false);
-                    let row = self
+                    let current = self
                         .changed_windows
                         .iter()
-                        .find(|row| row.token == token && same_window(&row.window, &requested))
-                        .cloned();
-                    if let Some(row) = row {
-                        self.select(Some(row.window.clone()), true);
-                        self.show_mini_detail(&row.window, row.token);
+                        .find(|row| row.matches(&requested, token))
+                        .map(|row| row.window.clone());
+                    if let Some(window) = current {
+                        self.select(Some(window), true);
+                        self.show_mini_detail(&requested, token);
                     }
                 }
             }
@@ -5272,7 +5399,7 @@ impl App {
                         && self
                             .changed_windows
                             .iter()
-                            .any(|row| row.token == token && same_window(&row.window, &window));
+                            .any(|row| row.matches(&window, token));
                     if current {
                         if let Err(error) = self.controller.activate(&window) {
                             self.report_error(&error);
@@ -5291,9 +5418,7 @@ impl App {
                 self.pending_changed_activation = None;
                 self.pending_mini_selection = None;
                 self.pending_mini_activation = None;
-                WINDOW_CHOICE.with(|pending| {
-                    pending.borrow_mut().take();
-                });
+                WINDOW_CHOICE.set(None);
                 self.picker_warning = None;
                 self.picking = true;
                 if self.picker_overlay.is_none() {
@@ -5342,9 +5467,7 @@ impl App {
                         window_control::describe_window(requested.hwnd)
                             .filter(|current| same_window(current, &requested))
                     });
-                if let Some(overlay) = &mut self.picker_overlay {
-                    overlay.hide();
-                }
+                self.picker_overlay = None;
                 self.picking = false;
                 release_picker_capture(self.hwnd);
                 SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
@@ -5354,7 +5477,7 @@ impl App {
                         self.window_query.clear();
                     }
                     self.select(Some(window.clone()), true);
-                    self.refresh();
+                    self.refresh_window_options();
                     if self.mini_mode {
                         if let Some(token) = self
                             .changed_windows
@@ -5379,13 +5502,15 @@ impl App {
             EVENT_SLIDER | EVENT_MINI_SLIDER
                 if (event == EVENT_MINI_SLIDER) == self.mini_mode
                     && !self.settings_page
-                    && (parameter as usize >> 8) == (interaction_version() & (usize::MAX >> 8)) =>
+                    && (parameter as usize >> 9) == (interaction_version() & (usize::MAX >> 9)) =>
             {
-                if self.mini_mode {
+                if self.mini_mode && self.mini_detail_index().is_none() {
                     self.update_mini_view();
-                }
-                if !self.mini_mode || self.mini_detail.is_some() {
-                    self.apply_percent((parameter as usize & 0xff).min(100) as u8);
+                } else {
+                    self.apply_percent(
+                        (parameter as usize & 0xff).min(100) as u8,
+                        parameter & 0x100 != 0,
+                    );
                 }
             }
             EVENT_SELF_SLIDER => self.set_self_transparency(
@@ -5413,6 +5538,13 @@ impl App {
                     }
                     ID_SETTINGS => self.show_page(!self.settings_page),
                     ID_SETTINGS_BACK => self.show_page(false),
+                    ID_AUTOSTART
+                        if self.settings_page
+                            && (parameter as u32 >> 16) == BN_CLICKED
+                            && IsWindowEnabled(self.control(ID_AUTOSTART)) != 0 =>
+                    {
+                        self.sync_autostart(Some(self.checked(ID_AUTOSTART)));
+                    }
                     ID_CLOSE_TO_TRAY => self.set_close_to_tray(),
                     ID_DEFAULT_CONTAINER => self.set_default_container(),
                     ID_SHOW_ICONS | ID_PRIVACY | ID_SHOW_WINDOW_NAME => {
@@ -5442,9 +5574,10 @@ impl App {
                         self.restore_all();
                     }
                     ID_TOPMOST => self.toggle_topmost(),
-                    id if (ID_PRESET..ID_PRESET + 5).contains(&id) => {
-                        self.apply_percent(self.settings.preset_levels[(id - ID_PRESET) as usize])
-                    }
+                    id if (ID_PRESET..ID_PRESET + 5).contains(&id) => self.apply_percent(
+                        self.settings.preset_levels[(id - ID_PRESET) as usize],
+                        false,
+                    ),
                     _ => {}
                 }
             }
@@ -5991,7 +6124,7 @@ unsafe extern "system" fn window_proc(
                     // 每次绘制以主窗实际置顶状态为准，不依赖按钮焦点或属性缓存
                     GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0
                 } else {
-                    !GetPropW(item.hwndItem, wide(BUTTON_SELECTED_PROP).as_ptr()).is_null()
+                    !GetPropW(item.hwndItem, BUTTON_SELECTED_PROP).is_null()
                 };
                 ui_theme::draw_button(item, style, selected);
                 return 1;
@@ -6049,7 +6182,9 @@ unsafe extern "system" fn window_proc(
                     } else {
                         value
                     };
-                    let parameter = (interaction_version() << 8) | value as usize;
+                    let tracking = (wparam as u32 & 0xffff) == TB_THUMBTRACK;
+                    let parameter =
+                        (interaction_version() << 9) | ((tracking as usize) << 8) | value as usize;
                     let event = if mini {
                         EVENT_MINI_SLIDER
                     } else {
@@ -6520,15 +6655,150 @@ mod resize_tests {
         a[0] + a[2] <= b[0] || b[0] + b[2] <= a[0] || a[1] + a[3] <= b[1] || b[1] + b[3] <= a[1]
     }
 
+    struct HiddenParent(HWND);
+
+    impl HiddenParent {
+        unsafe fn control(class: &str, style: u32, width: i32, height: i32) -> Self {
+            assert_ne!(
+                InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+                    dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+                    dwICC: ICC_BAR_CLASSES | ICC_LISTVIEW_CLASSES,
+                }),
+                0
+            );
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                wide(class).as_ptr(),
+                null(),
+                WS_POPUP | style,
+                0,
+                0,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            Self(hwnd)
+        }
+    }
+
+    impl Drop for HiddenParent {
+        fn drop(&mut self) {
+            unsafe { DestroyWindow(self.0) };
+        }
+    }
+
     #[test]
-    fn hiding_a_button_releases_only_its_own_capture() {
-        struct HiddenParent(HWND);
-        impl Drop for HiddenParent {
-            fn drop(&mut self) {
-                unsafe { DestroyWindow(self.0) };
+    fn hidden_sliders_keep_thumb_geometry_in_sync_with_position() {
+        unsafe {
+            for vertical in [false, true] {
+                let control = HiddenParent::control(
+                    "msctls_trackbar32",
+                    TBS_NOTICKS | if vertical { TBS_VERT } else { 0 },
+                    if vertical { 32 } else { 240 },
+                    if vertical { 240 } else { 32 },
+                );
+                let hwnd = control.0;
+                assert!(ui_theme::install_trackbar_theme(hwnd, false));
+                let coordinate = |position| {
+                    sync_slider_position(hwnd, position);
+                    assert_eq!(SendMessageW(hwnd, TBM_GETPOS, 0, 0), position as isize);
+                    let mut thumb: RECT = zeroed();
+                    SendMessageW(hwnd, TBM_GETTHUMBRECT, 0, &mut thumb as *mut RECT as LPARAM);
+                    if vertical {
+                        thumb.top
+                    } else {
+                        thumb.left
+                    }
+                };
+                let middle = coordinate(50);
+                let end = coordinate(100);
+                let start = coordinate(0);
+                assert!(
+                    start < middle && middle < end,
+                    "vertical={vertical}, positions={start}/{middle}/{end}"
+                );
+                assert_eq!(coordinate(50), middle);
             }
         }
+    }
 
+    #[test]
+    fn failed_subitem_write_clears_the_list_and_allows_a_retry() {
+        unsafe extern "system" fn reject_cell(
+            hwnd: HWND,
+            message: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+            _: usize,
+            column: usize,
+        ) -> LRESULT {
+            if message == LVM_SETITEMTEXTW
+                && lp != 0
+                && (*(lp as *const LVITEMW)).iSubItem == column as i32
+            {
+                return 0;
+            }
+            DefSubclassProc(hwnd, message, wp, lp)
+        }
+        unsafe {
+            let list = HiddenParent::control("SysListView32", LVS_REPORT, 300, 120);
+            let hwnd = list.0;
+            let column = LVCOLUMNW {
+                mask: LVCF_WIDTH,
+                cx: 80,
+                ..zeroed()
+            };
+            for index in 0..3 {
+                assert_eq!(
+                    SendMessageW(
+                        hwnd,
+                        LVM_INSERTCOLUMNW,
+                        index,
+                        &column as *const _ as LPARAM
+                    ),
+                    index as isize
+                );
+            }
+            let mut app = App::new(true, Ok(Settings::default()));
+            app.hwnd = hwnd;
+            app.controls.push(Control {
+                hwnd,
+                id: ID_CHANGED_LIST,
+                bounds: None,
+            });
+            app.changed_windows.push(ChangedWindowInfo {
+                window: WindowInfo {
+                    hwnd,
+                    title: "Test".into(),
+                    process_id: GetCurrentProcessId(),
+                    thread_id: GetCurrentThreadId(),
+                },
+                token: 1,
+                transparency: 25,
+                taskbar_hidden: false,
+                container_mode: false,
+                topmost: false,
+            });
+            for failed in [1, 2] {
+                assert_ne!(SetWindowSubclass(hwnd, Some(reject_cell), 1, failed), 0);
+                app.rebuild_changed_list(&[]);
+                assert_eq!(SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0), 0);
+                assert!(app.changed_list_dirty && app.pending_error.take().is_some());
+                assert_ne!(RemoveWindowSubclass(hwnd, Some(reject_cell), 1), 0);
+                app.rebuild_changed_list(&[]);
+                assert_eq!(SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0), 1);
+                assert!(!app.changed_list_dirty && app.pending_error.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_a_button_releases_only_its_own_capture() {
         unsafe {
             let create = |class: &str, style, parent| {
                 let hwnd = CreateWindowExW(

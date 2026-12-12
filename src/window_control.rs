@@ -57,6 +57,12 @@ pub struct ChangedWindowInfo {
     pub topmost: bool,
 }
 
+impl ChangedWindowInfo {
+    pub fn matches(&self, window: &WindowInfo, token: usize) -> bool {
+        self.token == token && same_window(&self.window, window)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LayeredAttributes {
     color_key: u32,
@@ -329,7 +335,12 @@ impl WindowController {
         Ok(())
     }
 
-    pub fn apply(&mut self, window: &WindowInfo, transparency: u8) -> Result<(), String> {
+    // 返回管理令牌及本次调整前是否已经维护透明度
+    pub fn apply(
+        &mut self,
+        window: &WindowInfo,
+        transparency: u8,
+    ) -> Result<(usize, bool), String> {
         if transparency > 100 {
             return Err(tr(
                 "透明程度必须在 0 到 100 之间",
@@ -339,7 +350,8 @@ impl WindowController {
         }
         self.track(window)?;
         let key = window.hwnd as usize;
-        let tracked = self.changed.get(&key).cloned().expect("已登记窗口");
+        let tracked = &self.changed[&key];
+        let previous = (tracked.token, tracked.desired_transparency.is_some());
         if let Some(container) = self.containers.get_mut(&key) {
             container.set_transparency(transparency)?;
             if let Some(current) = self.changed.get_mut(&key) {
@@ -347,12 +359,13 @@ impl WindowController {
                 current.desired_transparency = Some(transparency);
                 current.clear_maintenance_failures();
             }
-            return Ok(());
+            return Ok(previous);
         }
         let before = snapshot(window.hwnd)?;
         let requested = snapshot_with_transparency(before, transparency);
 
         self.require_selection(window)?;
+        let tracked = tracked.clone();
         if let Err(error) = self.write_snapshot(&tracked, requested) {
             if !self.owns(&tracked) {
                 self.changed.remove(&key);
@@ -389,7 +402,7 @@ impl WindowController {
             tracked.desired_transparency = Some(transparency);
             tracked.clear_maintenance_failures();
         }
-        Ok(())
+        Ok(previous)
     }
 
     pub fn set_container_mode(&mut self, window: &WindowInfo, enabled: bool) -> Result<(), String> {
@@ -402,7 +415,7 @@ impl WindowController {
         enabled: bool,
         completed: &[window_topmost::Completion],
     ) -> Result<(), String> {
-        let tracked = self.tracked_window(window)?;
+        let tracked = self.tracked_window(window)?.clone();
         let key = window.hwnd as usize;
         if self.topmost_actions.contains_key(&key) {
             return Err(window_topmost::pending_message());
@@ -530,9 +543,9 @@ impl WindowController {
 
     pub fn check_container_compatibility(&self, window: &WindowInfo) -> Result<(), String> {
         let tracked = self.tracked_window(window)?;
-        self.require_owned(&tracked)?;
+        self.require_owned(tracked)?;
         let supported = WindowContainer::check_render_compatibility(window);
-        self.require_owned(&tracked)?;
+        self.require_owned(tracked)?;
         supported
     }
 
@@ -646,21 +659,18 @@ impl WindowController {
             .map_or(Ok(tracked.window.hwnd), WindowContainer::hwnd)
     }
 
-    pub fn event_targets(&self) -> Vec<(HWND, usize, bool, bool)> {
-        self.changed
-            .iter()
-            .filter_map(|(key, tracked)| {
-                let container = self.containers.contains_key(key);
-                if !container && !self.owns(tracked) {
-                    return None;
-                }
-                let maintain = !self.container_restores.contains(key)
-                    && (container
-                        || tracked.desired_transparency.is_some()
-                        || (tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled));
-                Some((tracked.window.hwnd, tracked.token, maintain, container))
-            })
-            .collect()
+    pub fn event_targets(&self) -> impl Iterator<Item = (HWND, usize, bool, bool)> + '_ {
+        self.changed.iter().filter_map(move |(key, tracked)| {
+            let container = self.containers.contains_key(key);
+            if !container && !self.owns(tracked) {
+                return None;
+            }
+            let maintain = !self.container_restores.contains(key)
+                && (container
+                    || tracked.desired_transparency.is_some()
+                    || (tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled));
+            Some((tracked.window.hwnd, tracked.token, maintain, container))
+        })
     }
 
     pub fn maintain_transparency(&mut self, hwnd: HWND, token: usize) -> Vec<String> {
@@ -680,12 +690,11 @@ impl WindowController {
             .changed
             .get(&key)
             .filter(|tracked| tracked.token == token && tracked.desired_transparency.is_some())
-            .cloned()
         else {
             return Vec::new();
         };
         let mut failures = Vec::new();
-        if !self.owns(&tracked) {
+        if !self.owns(tracked) {
             self.changed.remove(&key);
             return failures;
         }
@@ -695,31 +704,23 @@ impl WindowController {
         if tracked.maintenance_is_cooling_down(Instant::now()) {
             return failures;
         }
-        if let Err(error) = validate_target(&tracked.window) {
-            if self.owns(&tracked) {
-                if is_visible_restored(hwnd) {
-                    self.record_maintenance_failure(&tracked, error, &mut failures);
-                }
-            } else {
-                self.changed.remove(&key);
-            }
-            return failures;
-        }
         let transparency = tracked.desired_transparency.expect("已设置透明度目标");
-        let before = match snapshot(tracked.window.hwnd) {
-            Ok(before) => before,
-            Err(error) => {
-                if self.owns(&tracked) {
-                    if is_visible_restored(hwnd) {
-                        self.record_maintenance_failure(&tracked, error, &mut failures);
+        let before =
+            match validate_target(&tracked.window).and_then(|_| snapshot(tracked.window.hwnd)) {
+                Ok(before) => before,
+                Err(error) => {
+                    if self.owns(tracked) {
+                        if is_visible_restored(hwnd) {
+                            let tracked = tracked.clone();
+                            self.record_maintenance_failure(&tracked, error, &mut failures);
+                        }
+                    } else {
+                        self.changed.remove(&key);
                     }
-                } else {
-                    self.changed.remove(&key);
+                    return failures;
                 }
-                return failures;
-            }
-        };
-        if !self.owns(&tracked) {
+            };
+        if !self.owns(tracked) {
             self.changed.remove(&key);
             return failures;
         }
@@ -735,6 +736,8 @@ impl WindowController {
             }
             return failures;
         }
+        // 常规补检只借用跟踪记录，需要写入时才保留回滚快照
+        let tracked = tracked.clone();
         let requested = snapshot_with_transparency(before, transparency);
         if let Err(error) = self.write_snapshot(&tracked, requested) {
             if !self.owns(&tracked) {
@@ -775,7 +778,7 @@ impl WindowController {
     // 返回前台激活是否被 Windows 接受，窗口显示请求可能异步完成
     pub fn activate(&self, window: &WindowInfo) -> Result<bool, String> {
         let tracked = self.tracked_window(window)?;
-        self.require_owned(&tracked)?;
+        self.require_owned(tracked)?;
         self.require_container_ready(window.hwnd as usize)?;
         if let Some(container) = self.containers.get(&(window.hwnd as usize)) {
             let activated = container.activate()?;
@@ -798,14 +801,14 @@ impl WindowController {
                 ));
             }
         }
-        self.require_owned(&tracked)?;
+        self.require_owned(tracked)?;
         let activated = unsafe { SetForegroundWindow(window.hwnd) != 0 };
         if tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled {
             let taskbar = TaskbarList::new()?;
-            self.require_owned(&tracked)?;
+            self.require_owned(tracked)?;
             taskbar.set_hidden(window.hwnd, true)?;
         }
-        self.require_owned(&tracked)?;
+        self.require_owned(tracked)?;
         Ok(activated)
     }
 
@@ -814,7 +817,7 @@ impl WindowController {
         if self.topmost_actions.contains_key(&(window.hwnd as usize)) {
             return Err(window_topmost::pending_message());
         }
-        self.observed_topmost(&tracked)
+        self.observed_topmost(tracked)
     }
 
     fn observed_topmost(&self, tracked: &ChangedWindow) -> Result<bool, String> {
@@ -831,7 +834,7 @@ impl WindowController {
     }
 
     pub fn set_topmost(&mut self, window: &WindowInfo, enabled: bool) -> Result<(), String> {
-        let tracked = self.tracked_window(window)?;
+        let tracked = self.tracked_window(window)?.clone();
         let key = window.hwnd as usize;
         if self.topmost_actions.contains_key(&key) {
             return Err(window_topmost::pending_message());
@@ -950,9 +953,9 @@ impl WindowController {
             validate_taskbar_candidate(window)?;
         }
         let taskbar = TaskbarList::new()?;
-        self.require_owned(&tracked)?;
-        taskbar.set_hidden(self.taskbar_window(&tracked)?, hidden)?;
-        self.require_owned(&tracked)?;
+        self.require_owned(tracked)?;
+        taskbar.set_hidden(self.taskbar_window(tracked)?, hidden)?;
+        self.require_owned(tracked)?;
         if let Some(current) = self.changed.get_mut(&key) {
             if !container_mode {
                 current.direct_taskbar_hidden = hidden;
@@ -1115,64 +1118,61 @@ impl WindowController {
     }
 
     pub fn changed_windows(&mut self) -> Vec<ChangedWindowInfo> {
-        let mut pending: Vec<_> = self.changed.values().cloned().collect();
+        let mut pending: Vec<_> = self
+            .changed
+            .iter()
+            .map(|(&key, tracked)| (tracked.token, key))
+            .collect();
         // 令牌只在首次登记时分配，调整或切换窗口不改变列表顺序
-        pending.sort_by_key(|tracked| tracked.token);
+        pending.sort_unstable();
         let mut windows = Vec::with_capacity(pending.len());
-        for tracked in pending {
-            let key = tracked.window.hwnd as usize;
-            if !self.owns(&tracked) && !self.containers.contains_key(&key) {
+        for (token, key) in pending {
+            let tracked = &self.changed[&key];
+            let container = self.containers.get(&key);
+            if !self.owns(tracked) && container.is_none() {
                 self.forget_stale(key);
                 continue;
             }
-            let mut window = tracked.window.clone();
-            if let Some(title) = current_title(&window) {
-                window.title = title;
-            }
-            let observed = if let Some(container) = self.containers.get(&key) {
+            let window = WindowInfo {
+                title: current_title(&tracked.window)
+                    .unwrap_or_else(|| tracked.window.title.clone()),
+                ..tracked.window
+            };
+            let observed = if let Some(container) = container {
                 Ok(container.transparency())
             } else {
                 validate_target(&window)
                     .and_then(|_| snapshot(window.hwnd))
                     .map(snapshot_transparency)
             };
-            let transparency = observed
-                .as_ref()
-                .copied()
-                .unwrap_or(tracked.last_transparency);
-            let topmost = self.observed_topmost(&tracked).unwrap_or(false);
-            if !self.owns(&tracked) && !self.containers.contains_key(&key) {
+            let topmost = self.observed_topmost(tracked).unwrap_or(false);
+            if !self.owns(tracked) && container.is_none() {
                 self.forget_stale(key);
                 continue;
             }
-            if let Some(current) = self.changed.get_mut(&key) {
-                current.window.title = window.title.clone();
-                if observed.is_ok() {
-                    current.last_transparency = transparency;
-                }
+            let current = self.changed.get_mut(&key).expect("已登记窗口");
+            if current.window.title != window.title {
+                current.window.title.clone_from(&window.title);
+            }
+            if let Ok(transparency) = observed {
+                current.last_transparency = transparency;
             }
             windows.push(ChangedWindowInfo {
                 window,
-                token: tracked.token,
-                transparency,
-                taskbar_hidden: tracked.taskbar_hidden,
-                container_mode: self.containers.contains_key(&key),
+                token,
+                transparency: current.last_transparency,
+                taskbar_hidden: current.taskbar_hidden,
+                container_mode: container.is_some(),
                 topmost,
             });
         }
         windows
     }
 
-    pub fn changed_count(&self) -> usize {
+    pub fn has_changed_windows(&self) -> bool {
         self.changed
-            .values()
-            .filter(|tracked| {
-                self.owns(tracked)
-                    || self
-                        .containers
-                        .contains_key(&(tracked.window.hwnd as usize))
-            })
-            .count()
+            .iter()
+            .any(|(key, tracked)| self.owns(tracked) || self.containers.contains_key(key))
     }
 
     pub fn is_changed(&self, window: &WindowInfo) -> bool {
@@ -1276,7 +1276,7 @@ impl WindowController {
         Ok(())
     }
 
-    fn tracked_window(&self, window: &WindowInfo) -> Result<ChangedWindow, String> {
+    fn tracked_window(&self, window: &WindowInfo) -> Result<&ChangedWindow, String> {
         let tracked = self.changed.get(&(window.hwnd as usize)).ok_or(tr(
             "该窗口不在已调整列表中，请刷新列表后重试",
             "The window is not in the managed list; refresh the list and try again",
@@ -1289,7 +1289,7 @@ impl WindowController {
             .into());
         }
         self.require_owned(tracked)?;
-        Ok(tracked.clone())
+        Ok(tracked)
     }
 
     fn owns(&self, tracked: &ChangedWindow) -> bool {
@@ -1782,15 +1782,17 @@ unsafe fn protected_window(hwnd: HWND) -> bool {
     if length <= 0 {
         return true;
     }
-    matches!(
-        String::from_utf16_lossy(&class[..length as usize]).as_str(),
-        "Progman"
-            | "WorkerW"
-            | "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "#32769"
-            | "MultitaskingViewFrame"
-    )
+    let class = &class[..length as usize];
+    [
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "#32769",
+        "MultitaskingViewFrame",
+    ]
+    .into_iter()
+    .any(|name| name.len() == class.len() && class.iter().copied().eq(name.encode_utf16()))
 }
 
 unsafe fn cloaked_or_unknown(hwnd: HWND) -> bool {

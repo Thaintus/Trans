@@ -261,6 +261,14 @@ impl ContainerFrame {
             || (self.maximize_button && hit == HTMAXBUTTON)
     }
 
+    unsafe fn update_hover(&self, host: HWND, hit: u32) {
+        // 只有按钮有悬停样式，移过图标、标题和边框不触发整条重绘
+        let button = if self.is_button(hit) { hit } else { HTNOWHERE };
+        if self.hover.replace(button) != button {
+            self.paint(host);
+        }
+    }
+
     unsafe fn paint(&self, host: HWND) {
         let mut icon = SendMessageW(host, WM_GETICON, ICON_SMALL as usize, 0) as HICON;
         if icon.is_null() {
@@ -297,13 +305,15 @@ impl ContainerFrame {
         };
         let mut metrics: NONCLIENTMETRICSW = zeroed();
         metrics.cbSize = size_of::<NONCLIENTMETRICSW>() as u32;
-        let font = if SystemParametersInfoForDpi(
-            SPI_GETNONCLIENTMETRICS,
-            metrics.cbSize,
-            &mut metrics as *mut _ as _,
-            0,
-            layout.dpi,
-        ) != 0
+        let font = if layout.show_title()
+            && length > 0
+            && SystemParametersInfoForDpi(
+                SPI_GETNONCLIENTMETRICS,
+                metrics.cbSize,
+                &mut metrics as *mut _ as _,
+                0,
+                layout.dpi,
+            ) != 0
         {
             metrics.lfCaptionFont.lfQuality = CLEARTYPE_QUALITY;
             CreateFontIndirectW(&metrics.lfCaptionFont)
@@ -573,10 +583,7 @@ impl ContainerFrame {
                 }
             }
             WM_NCMOUSEMOVE => {
-                let hit = wp as u32;
-                if self.hover.replace(hit) != hit {
-                    self.paint(host);
-                }
+                self.update_hover(host, wp as u32);
                 let mut tracking = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE | TME_NONCLIENT,
@@ -587,8 +594,7 @@ impl ContainerFrame {
                 return Some(0);
             }
             WM_NCMOUSELEAVE => {
-                self.hover.set(HTNOWHERE);
-                self.paint(host);
+                self.update_hover(host, HTNOWHERE);
                 return Some(0);
             }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if self.is_button(wp as u32) => {
@@ -602,10 +608,7 @@ impl ContainerFrame {
                 return Some(0);
             }
             WM_MOUSEMOVE if self.pressed.get() != HTNOWHERE => {
-                let hit = self.cursor_hit(host);
-                if self.hover.replace(hit) != hit {
-                    self.paint(host);
-                }
+                self.update_hover(host, self.cursor_hit(host));
                 return Some(0);
             }
             WM_LBUTTONUP if self.pressed.get() != HTNOWHERE => {

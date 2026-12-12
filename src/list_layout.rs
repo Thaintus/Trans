@@ -3,8 +3,8 @@ use std::mem::zeroed;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::Controls::{
-    ShowScrollBar, HDM_GETITEMCOUNT, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SCROLL,
-    LVM_SETCOLUMNWIDTH,
+    ShowScrollBar, HDM_GETITEMCOUNT, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SCROLL,
+    LVM_SETCOLUMNWIDTH, LVM_SETITEMTEXTW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetScrollPos, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_STYLE,
@@ -38,6 +38,46 @@ pub fn column_capacity(client_width: i32) -> i32 {
     client_width.saturating_sub(1).max(0)
 }
 
+// 滑动时直接生成带结束符的 UTF-16 文本，主窗口和两种列表共用
+pub fn percent_text(percent: u8) -> [u16; 5] {
+    let digit = |value: u8| u16::from(b'0' + value % 10);
+    let sign = u16::from(b'%');
+    match percent {
+        0..=9 => [digit(percent), sign, 0, 0, 0],
+        10..=99 => [digit(percent / 10), digit(percent), sign, 0, 0],
+        _ => [
+            digit(percent / 100),
+            digit(percent / 10),
+            digit(percent),
+            sign,
+            0,
+        ],
+    }
+}
+
+pub unsafe fn set_list_percent(hwnd: HWND, row: usize, percent: u8) -> bool {
+    set_cell(hwnd, row, 1, &mut percent_text(percent))
+}
+
+pub unsafe fn set_list_cell(hwnd: HWND, row: usize, column: i32, value: &str) -> bool {
+    let mut text: Vec<_> = value.encode_utf16().chain(Some(0)).collect();
+    set_cell(hwnd, row, column, &mut text)
+}
+
+unsafe fn set_cell(hwnd: HWND, row: usize, column: i32, text: &mut [u16]) -> bool {
+    let item = LVITEMW {
+        iSubItem: column,
+        pszText: text.as_mut_ptr(),
+        ..zeroed()
+    };
+    SendMessageW(
+        hwnd,
+        LVM_SETITEMTEXTW,
+        row,
+        &item as *const LVITEMW as isize,
+    ) != 0
+}
+
 pub unsafe fn reset_horizontal_offset(hwnd: HWND) {
     let offset = GetScrollPos(hwnd, SB_HORZ) as isize;
     if offset != 0 {
@@ -63,10 +103,12 @@ pub unsafe fn fit_columns<const N: usize>(
             break;
         };
         let targets = column_widths(column_capacity(current));
+        let widths: [i32; N] =
+            std::array::from_fn(|index| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32);
         // 先缩窄再扩宽，避免逐列更新时临时超过可用宽度
         for shrinking in [true, false] {
             for (index, target) in targets.iter().copied().enumerate() {
-                let old = SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
+                let old = widths[index];
                 if old != target && (old > target) == shrinking {
                     SendMessageW(hwnd, LVM_SETCOLUMNWIDTH, index, target as isize);
                 }
@@ -91,8 +133,8 @@ fn resize_capacity(client_width: i32, outer_width: i32, requested_width: i32) ->
     column_capacity(width.clamp(0, i64::from(i32::MAX)) as i32)
 }
 
-fn shrink_columns(current: &[i32], capacity: i32) -> Vec<i32> {
-    let widths: Vec<_> = current.iter().map(|&width| width.max(0)).collect();
+fn shrink_columns<const N: usize>(current: [i32; N], capacity: i32) -> [i32; N] {
+    let widths = current.map(|width| width.max(0));
     let total: i64 = widths.iter().map(|&width| i64::from(width)).sum();
     let capacity = capacity.max(0);
     if total <= i64::from(capacity) {
@@ -100,16 +142,13 @@ fn shrink_columns(current: &[i32], capacity: i32) -> Vec<i32> {
     }
     let mut prefix = 0i64;
     let mut allocated = 0i32;
-    widths
-        .into_iter()
-        .map(|width| {
-            prefix += i64::from(width);
-            let end = (i128::from(prefix) * i128::from(capacity) / i128::from(total)) as i32;
-            let result = end - allocated;
-            allocated = end;
-            result
-        })
-        .collect()
+    widths.map(|width| {
+        prefix += i64::from(width);
+        let end = (i128::from(prefix) * i128::from(capacity) / i128::from(total)) as i32;
+        let result = end - allocated;
+        allocated = end;
+        result
+    })
 }
 
 pub unsafe fn prepare_resize(hwnd: HWND, position: &WINDOWPOS) {
@@ -137,10 +176,11 @@ pub unsafe fn prepare_resize(hwnd: HWND, position: &WINDOWPOS) {
         outer.right - outer.left,
         position.cx,
     );
-    let current: Vec<_> = (0..count as usize)
-        .map(|index| SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32)
-        .collect();
-    let targets = shrink_columns(&current, capacity);
+    let mut current = [0; 3];
+    for (index, width) in current[..count as usize].iter_mut().enumerate() {
+        *width = SendMessageW(hwnd, LVM_GETCOLUMNWIDTH, index, 0) as i32;
+    }
+    let targets = shrink_columns(current, capacity);
     let _scope = PrepareScope::new(hwnd);
     for (index, (old, target)) in current.into_iter().zip(targets).enumerate() {
         if target < old {
@@ -154,6 +194,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn percentage_text_is_terminated_and_has_no_leading_zeroes() {
+        for percent in 0..=u8::MAX {
+            let text = percent_text(percent);
+            let end = text.iter().position(|&c| c == 0).unwrap();
+            assert_eq!(
+                String::from_utf16(&text[..end]).unwrap(),
+                format!("{percent}%")
+            );
+        }
+    }
+
+    #[test]
     fn shrink_happens_before_the_native_client_width_changes() {
         for border in [0, 2, 4] {
             let mut outer = 800;
@@ -161,7 +213,7 @@ mod tests {
                 let client = outer - border;
                 let current = [client - 39, 38];
                 let capacity = resize_capacity(client, outer, requested);
-                let prepared = shrink_columns(&current, capacity);
+                let prepared = shrink_columns(current, capacity);
                 assert_eq!(capacity, column_capacity(requested - border));
                 assert!(prepared.iter().sum::<i32>() <= capacity);
                 assert!(prepared.iter().zip(current).all(|(&new, old)| new <= old));
@@ -172,23 +224,18 @@ mod tests {
 
     #[test]
     fn mini_hidden_percentage_column_stays_hidden_during_preshrink() {
-        assert_eq!(shrink_columns(&[200, 0], 49), [49, 0]);
-        assert_eq!(shrink_columns(&[0, 200], 49), [0, 49]);
-        assert_eq!(shrink_columns(&[0, 0], 49), [0, 0]);
-        assert_eq!(shrink_columns(&[10, 20], 50), [10, 20]);
+        assert_eq!(shrink_columns([200, 0], 49), [49, 0]);
+        assert_eq!(shrink_columns([0, 200], 49), [0, 49]);
+        assert_eq!(shrink_columns([0, 0], 49), [0, 0]);
+        assert_eq!(shrink_columns([10, 20], 50), [10, 20]);
     }
 
     #[test]
     fn shrinking_columns_never_creates_a_transient_overflow() {
-        for current in [
-            vec![301, 100, 100],
-            vec![150, 38],
-            vec![1, 0],
-            vec![i32::MAX; 3],
-        ] {
+        for current in [[301, 100, 100], [150, 38, 0], [1, 0, 0], [i32::MAX; 3]] {
             for capacity in [0, 1, 2, 49, 299, i32::MAX] {
-                let target = shrink_columns(&current, capacity);
-                let mut applied = current.clone();
+                let target = shrink_columns(current, capacity);
+                let mut applied = current;
                 for (index, width) in target.iter().copied().enumerate() {
                     applied[index] = width;
                     assert!(applied.iter().zip(&current).all(|(new, old)| new <= old));
