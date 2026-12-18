@@ -20,10 +20,39 @@ use crate::ui_theme::{self, pixels};
 pub const SCROLL_CHANGED: u32 = WM_APP + 4;
 const LAYOUT_NOTICE: u32 = WM_APP + 51;
 const CHILD_SUBCLASS: usize = 0x5452_5350;
-const CONTENT_HEIGHT: i32 = 568;
+pub const HEADER_HEIGHT: i32 = 28;
+const HEADER_GAP: i32 = 6;
+const SECTION_GAP: i32 = 8;
 const SCROLL_LINE: i32 = 24;
-const WHEEL_STEP: i32 = 120;
 const SCROLL_GUTTER: i32 = 12;
+
+// 标题、分组边框、子控件和滚动范围共用同一套逻辑坐标
+#[derive(Clone, Copy)]
+pub struct Section {
+    pub header: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+impl Section {
+    const fn new(header: i32, height: i32) -> Self {
+        let top = header + HEADER_HEIGHT + HEADER_GAP;
+        Self {
+            header,
+            top,
+            bottom: top + height,
+        }
+    }
+}
+
+const SECTIONS: [Section; 4] = {
+    let general = Section::new(0, 204);
+    let shortcut = Section::new(general.bottom + SECTION_GAP, 56);
+    let presets = Section::new(shortcut.bottom + SECTION_GAP, 74);
+    let about = Section::new(presets.bottom + SECTION_GAP, 68);
+    [general, shortcut, presets, about]
+};
+const CONTENT_HEIGHT: i32 = SECTIONS[3].bottom + 4;
 
 struct ScrollGeometry {
     top: i32,
@@ -269,20 +298,9 @@ impl PanelState {
     }
 
     unsafe fn mouse_wheel(&self, wparam: WPARAM) {
-        let delta = (wparam >> 16) as u16 as i16 as i32;
-        let accumulated = self.wheel_remainder.get().saturating_add(delta);
-        let steps = accumulated / WHEEL_STEP;
-        self.wheel_remainder.set(accumulated % WHEEL_STEP);
-        if steps == 0 {
+        let Some((steps, lines)) = ui_theme::wheel_scroll(&self.wheel_remainder, wparam) else {
             return;
-        }
-        let mut lines = 3u32;
-        SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            (&mut lines as *mut u32).cast(),
-            0,
-        );
+        };
         let distance = if lines == u32::MAX {
             self.height.get().max(1)
         } else {
@@ -330,11 +348,30 @@ impl PanelState {
         let dpi = self.dpi.get();
         let offset = self.applied_offset.get();
         let content_width = self.content_width();
-        for (top, bottom) in [(36, 244), (284, 340), (388, 462), (506, 566)] {
-            let top = pixels(top, dpi) - offset;
-            let bottom = pixels(bottom, dpi) - offset;
+        for group in SECTIONS {
+            let header = pixels(group.header, dpi) - offset;
+            let top = pixels(group.top, dpi) - offset;
+            let bottom = pixels(group.bottom, dpi) - offset;
             // 保留边缘一像素的抗锯齿余量，滚动条单独重绘时跳过所有分组
-            if rect.left >= content_width || rect.bottom < top || rect.top > bottom {
+            if rect.left >= content_width || rect.bottom < header || rect.top > bottom {
+                continue;
+            }
+            if rect.top < top {
+                let center = header + pixels(HEADER_HEIGHT, dpi) / 2;
+                ui_theme::draw_rounded_surface(
+                    dc,
+                    &RECT {
+                        left: 1,
+                        top: center - pixels(7, dpi),
+                        right: 1 + pixels(3, dpi),
+                        bottom: center + pixels(7, dpi),
+                    },
+                    pixels(2, dpi),
+                    ui_theme::ACCENT,
+                    None,
+                );
+            }
+            if rect.bottom < top {
                 continue;
             }
             ui_theme::draw_rounded_surface(
@@ -345,9 +382,24 @@ impl PanelState {
                     right: content_width - 1,
                     bottom,
                 },
-                pixels(6, dpi),
+                pixels(8, dpi),
                 ui_theme::BACKGROUND,
                 Some((ui_theme::BORDER, 1)),
+            );
+        }
+        let divider = pixels(SECTIONS[0].top + 50, dpi) - offset;
+        if rect.top <= divider && divider < rect.bottom && rect.left < content_width {
+            let inset = pixels(12, dpi);
+            SetDCBrushColor(dc, ui_theme::BORDER);
+            FillRect(
+                dc,
+                &RECT {
+                    left: inset,
+                    top: divider,
+                    right: content_width - inset,
+                    bottom: divider + 1,
+                },
+                GetStockObject(DC_BRUSH),
             );
         }
         if rect.right <= content_width {
@@ -484,6 +536,10 @@ impl SettingsPanel {
 
     pub unsafe fn client_width(&self) -> i32 {
         self.state.content_width()
+    }
+
+    pub fn sections(&self) -> [Section; 4] {
+        SECTIONS
     }
 
     pub fn scroll_offset(&self) -> i32 {

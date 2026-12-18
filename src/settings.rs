@@ -142,7 +142,7 @@ impl Settings {
         for (index, level) in self.preset_levels.iter().enumerate() {
             if *level > 100 {
                 return Err(tr(
-                    &format!("预设挡位 {} 必须为 0 到 100 的整数", index + 1),
+                    &format!("预设档位 {} 必须为 0 到 100 的整数", index + 1),
                     &format!("Preset {} must be an integer between 0 and 100", index + 1),
                 )
                 .to_owned());

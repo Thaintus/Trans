@@ -11,7 +11,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemServices::{
-    SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_RIGHT,
+    SS_CENTER, SS_CENTERIMAGE, SS_ENDELLIPSIS, SS_LEFT, SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT,
 };
 use windows_sys::Win32::System::Threading::{
     CreateMutexW, GetCurrentProcessId, GetCurrentThreadId,
@@ -29,10 +29,11 @@ use crate::compact_menu;
 use crate::hotkey::Hotkey;
 use crate::list_layout::{percent_text, set_list_cell, set_list_percent};
 use crate::localization::{set_language, tr, Language};
+use crate::path_tooltip::PathTooltip;
 use crate::picker_overlay::PickerOverlay;
 use crate::presentation::{IconList, PrivacyNames};
 use crate::settings::{Settings, WindowGeometry, MAX_SELF_TRANSPARENCY};
-use crate::settings_panel::SettingsPanel;
+use crate::settings_panel::{SettingsPanel, HEADER_HEIGHT};
 use crate::tray::{self, TrayIcon};
 use crate::ui_theme::{self, ButtonStyle, ACCENT, MUTED, TEXT};
 use crate::window_control::{self, same_window, ChangedWindowInfo, WindowController, WindowInfo};
@@ -80,6 +81,7 @@ const EVENT_MINI_SLIDER: usize = 32;
 const EVENT_MINI_ACTIVATE: usize = 33;
 const EVENT_REDRAW: usize = 34;
 const EVENT_TOPMOST_SYNC: usize = 35;
+const EVENT_DISMISS_PATH: usize = 36;
 const HOTKEY_RESTORE: i32 = 1;
 const PLAIN_ESCAPE: Hotkey = Hotkey {
     modifiers: 0,
@@ -129,6 +131,7 @@ const ID_VERSION: i32 = 155;
 const ID_VERSION_TITLE: i32 = 156;
 const ID_VERSION_LABEL: i32 = 157;
 const ID_AUTOSTART: i32 = 158;
+const ID_AUTOSTART_INFO: i32 = 159;
 const ID_PRESETS_TITLE: i32 = 160;
 const ID_PRESETS_SAVE: i32 = 161;
 const ID_PROJECT_LABEL: i32 = 164;
@@ -136,8 +139,16 @@ const ID_PROJECT_LINK: i32 = 165;
 const PROJECT_URL: &str = "https://github.com/Thaintus/Trans";
 const ID_PRESET_LABEL: i32 = 170;
 const ID_PRESET_INPUT: i32 = 180;
+const GENERAL_OPTIONS: [i32; 5] = [
+    ID_DEFAULT_CONTAINER,
+    ID_CLOSE_TO_TRAY,
+    ID_PRIVACY,
+    ID_SHOW_ICONS,
+    ID_AUTOSTART,
+];
 const MENU_RESTORE_WINDOW: u32 = 200;
 const MENU_OPEN: u32 = 201;
+const MENU_SETTINGS: u32 = 203;
 const MENU_EXIT: u32 = 204;
 const MENU_HIDE_TASKBAR: u32 = 205;
 const MENU_SHOW_TASKBAR: u32 = 206;
@@ -661,6 +672,7 @@ fn settings_body_control(id: i32) -> bool {
             | ID_DEFAULT_CONTAINER
             | ID_CLOSE_TO_TRAY
             | ID_AUTOSTART
+            | ID_AUTOSTART_INFO
             | ID_SHOW_ICONS
             | ID_PRIVACY
             | ID_LANGUAGE_LABEL
@@ -703,13 +715,14 @@ fn control_caption(id: i32) -> Option<&'static str> {
         ID_DEFAULT_CONTAINER => tr("默认启用独立容器", "Use containers by default"),
         ID_CLOSE_TO_TRAY => tr("关闭至托盘", "Close to tray"),
         ID_AUTOSTART => tr("开机自启", "Start with Windows"),
+        ID_AUTOSTART_INFO => tr("复制当前程序路径", "Copy current executable path"),
         ID_SHOW_ICONS => tr("展示图标", "Show icons"),
         ID_PRIVACY => tr("隐私模式", "Privacy mode"),
         ID_LANGUAGE_LABEL => tr("语言", "Language"),
         ID_HOTKEY_TITLE => tr("快捷键", "Shortcut"),
         ID_HOTKEY_ENABLED => tr("启用", "Enabled"),
         ID_HOTKEY_SAVE | ID_PRESETS_SAVE => tr("保存", "Save"),
-        ID_PRESETS_TITLE => tr("预设挡位", "Presets"),
+        ID_PRESETS_TITLE => tr("预设档位 (%)", "Presets (%)"),
         ID_EXIT => tr("退出 Trans", "Exit Trans"),
         ID_VERSION_TITLE => tr("关于", "About"),
         ID_PROJECT_LABEL => tr("项目", "Project"),
@@ -1042,6 +1055,7 @@ unsafe fn show_popup(hwnd: HWND, request: &PopupRequest) -> Result<u32, String> 
             vec![
                 (MENU_OPEN, tr("打开", "Open")),
                 (MENU_TOGGLE_MODE, tr("切换", "Switch")),
+                (MENU_SETTINGS, tr("设置", "Settings")),
                 (MENU_EXIT, tr("退出", "Exit")),
             ],
             *point,
@@ -1640,6 +1654,12 @@ pub fn run() -> Result<(), String> {
             }
             if message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize {
                 let mut app = state.borrow_mut();
+                if app.settings_page && message.hwnd == app.control(ID_AUTOSTART_INFO) {
+                    if message.lParam & (1 << 30) == 0 {
+                        post(hwnd, EVENT_COMMAND, ID_AUTOSTART_INFO as isize);
+                    }
+                    continue;
+                }
                 if message.hwnd == app.control(ID_MINI_LIST) && app.mini_mode {
                     if message.lParam & (1 << 30) == 0 {
                         let index = SendMessageW(
@@ -1802,6 +1822,8 @@ struct App {
     mini_tooltip: Option<ControlTooltip>,
     mini_open_tooltip: Option<ControlTooltip>,
     mini_orientation_tooltip: Option<ControlTooltip>,
+    path_tooltip: Option<PathTooltip>,
+    autostart_width: Option<i32>,
     picker_overlay: Option<PickerOverlay>,
     picker_warning: Option<String>,
     privacy_names: Option<PrivacyNames>,
@@ -1822,6 +1844,7 @@ struct App {
     pending_mini_activation: Option<(WindowInfo, usize)>,
     mini_list: Option<crate::mini_list::MiniList>,
     settings_page: bool,
+    settings_from_mini: bool,
     smoke: bool,
     settings_panel: Option<SettingsPanel>,
     self_transparency: u8,
@@ -1869,6 +1892,8 @@ impl App {
             mini_tooltip: None,
             mini_open_tooltip: None,
             mini_orientation_tooltip: None,
+            path_tooltip: None,
+            autostart_width: None,
             picker_overlay: None,
             picker_warning: None,
             privacy_names: None,
@@ -1889,6 +1914,7 @@ impl App {
             mini_list: None,
             settings,
             settings_page: false,
+            settings_from_mini: false,
             smoke,
             settings_panel: None,
             self_transparency: 0,
@@ -2136,12 +2162,7 @@ impl App {
             ID_SELF_SLIDER,
             WS_TABSTOP | TBS_NOTICKS,
         )?;
-        self.add(
-            "STATIC",
-            "设置",
-            ID_SETTINGS_TITLE,
-            SS_LEFT | SS_CENTERIMAGE,
-        )?;
+        self.add("STATIC", "设置", ID_SETTINGS_TITLE, SS_OWNERDRAW)?;
         self.add(
             "BUTTON",
             "返回",
@@ -2149,7 +2170,8 @@ impl App {
             WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
         self.settings_panel = Some(SettingsPanel::new(hwnd)?);
-        self.add("STATIC", "基础配置", ID_BASIC_TITLE, SS_LEFT)?;
+        let heading = SS_LEFT | SS_CENTERIMAGE;
+        self.add("STATIC", "", ID_BASIC_TITLE, heading)?;
         self.add("STATIC", "", ID_LANGUAGE_LABEL, SS_LEFT | SS_CENTERIMAGE)?;
         self.add(
             "COMBOBOX",
@@ -2178,37 +2200,16 @@ impl App {
             )
             .into());
         }
-        self.add(
-            "BUTTON",
-            "默认启用独立容器",
-            ID_DEFAULT_CONTAINER,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        self.add(
-            "BUTTON",
-            "关闭至托盘",
-            ID_CLOSE_TO_TRAY,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
+        for id in GENERAL_OPTIONS {
+            self.add("BUTTON", "", id, WS_TABSTOP | BS_AUTOCHECKBOX as u32)?;
+        }
         self.add(
             "BUTTON",
             "",
-            ID_AUTOSTART,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            ID_AUTOSTART_INFO,
+            WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
-        self.add(
-            "BUTTON",
-            "展示图标",
-            ID_SHOW_ICONS,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        self.add(
-            "BUTTON",
-            "隐私模式",
-            ID_PRIVACY,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        self.add("STATIC", "快捷键", ID_HOTKEY_TITLE, SS_LEFT)?;
+        self.add("STATIC", "", ID_HOTKEY_TITLE, heading)?;
         self.add(
             "BUTTON",
             "启用",
@@ -2235,7 +2236,7 @@ impl App {
             ID_HOTKEY_SAVE,
             WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
-        self.add("STATIC", "预设挡位", ID_PRESETS_TITLE, SS_LEFT)?;
+        self.add("STATIC", "", ID_PRESETS_TITLE, heading)?;
         for index in 0..5 {
             self.add(
                 "STATIC",
@@ -2253,7 +2254,7 @@ impl App {
             SendMessageW(input, EM_SETLIMITTEXT, 3, 0);
             if !ui_theme::install_input_theme(input) {
                 return Err(tr(
-                    "无法初始化预设挡位输入样式",
+                    "无法初始化预设档位输入样式",
                     "Cannot initialize the preset input style",
                 )
                 .into());
@@ -2271,7 +2272,7 @@ impl App {
             ID_EXIT,
             WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
-        self.add("STATIC", "", ID_VERSION_TITLE, SS_LEFT)?;
+        self.add("STATIC", "", ID_VERSION_TITLE, heading)?;
         self.add(
             "STATIC",
             "",
@@ -2438,6 +2439,7 @@ impl App {
             self.control(ID_MINI_ORIENTATION),
             self.mini_orientation_caption(),
         );
+        self.path_tooltip = Some(PathTooltip::install(self.control(ID_AUTOSTART_INFO))?);
         SendMessageW(self.control(ID_SLIDER), TBM_SETRANGEMIN, 0, 0);
         SendMessageW(self.control(ID_SLIDER), TBM_SETRANGEMAX, 1, 100);
         SendMessageW(self.control(ID_SLIDER), TBM_SETPAGESIZE, 0, 5);
@@ -2538,6 +2540,7 @@ impl App {
         if self.layout_size == Some(size) {
             return;
         }
+        self.hide_path_tooltip();
         let _layout_scope = LayoutScope::new();
         let dpi_changed = dpi != self.dpi;
         if dpi_changed {
@@ -2550,6 +2553,7 @@ impl App {
                 (9, FW_NORMAL, "Microsoft YaHei UI"),
                 (11, FW_SEMIBOLD, "Microsoft YaHei UI"),
                 (11, FW_NORMAL, "Microsoft YaHei UI"),
+                (13, FW_SEMIBOLD, "Microsoft YaHei UI"),
             ] {
                 fonts.push(CreateFontW(
                     -pixel(height, dpi),
@@ -2573,10 +2577,11 @@ impl App {
                     ID_VALUE | ID_TARGET | ID_SETTINGS_TITLE => fonts[1],
                     ID_SETTINGS => fonts[2],
                     ID_SELF_LABEL => fonts[3],
-                    ID_VERSION | ID_VERSION_LABEL | ID_PROJECT_LABEL | ID_PROJECT_LINK
-                    | ID_MINI_LIST => fonts[5],
-                    5 | ID_CHANGED_TITLE | ID_BASIC_TITLE | ID_HOTKEY_TITLE | ID_PRESETS_TITLE
-                    | ID_VERSION_TITLE | ID_MINI_TITLE => fonts[4],
+                    ID_MINI_LIST => fonts[5],
+                    5 | ID_CHANGED_TITLE | ID_MINI_TITLE => fonts[4],
+                    ID_BASIC_TITLE | ID_HOTKEY_TITLE | ID_PRESETS_TITLE | ID_VERSION_TITLE => {
+                        fonts[6]
+                    }
                     _ => fonts[0],
                 };
                 let font = if font.is_null() {
@@ -2605,6 +2610,7 @@ impl App {
             {
                 SendMessageW(tooltip.hwnd, WM_SETFONT, tooltip_font as usize, 0);
             }
+            self.autostart_width = None;
             let header = SendMessageW(self.control(ID_CHANGED_LIST), LVM_GETHEADER, 0, 0) as HWND;
             if !header.is_null() {
                 let font = if fonts[4].is_null() {
@@ -2698,7 +2704,7 @@ impl App {
         let body_width = panel.client_width() * 96 / dpi as i32;
         let scroll_offset = panel.scroll_offset();
         let english = self.settings.language == Language::English;
-        let about_value_left = if english { 60 } else { 46 };
+        let about_value_left = if english { 66 } else { 48 };
         // 名称显隐和置顶均使用相同尺寸的图标按钮
         let topmost_width = pixel(24, dpi);
         let name_toggle_width = pixel(24, dpi);
@@ -2816,81 +2822,136 @@ impl App {
                 ));
             }
         }
-        let hotkey_label_width = if english { 78 } else { 56 };
-        let hotkey_input_left = hotkey_label_width + 18;
-        let hotkey_enabled_width = if english { 88 } else { 64 };
+        let [general, shortcut, presets, about] = panel.sections();
+        let inner_width = body_width - 24;
+        let field_left = if english { 84 } else { 76 };
+        let label_width = field_left - 18;
+        let enabled_width = if english { 88 } else { 64 };
         let save_width = 52;
-        let save_left = body_width - save_width;
-        // 按钮边框向内绘制，启用文字按实际可见边缘对齐并统一使用物理像素
+        let save_left = body_width - 12 - save_width;
+        // 统一设置页右侧操作的可见边缘，给快捷键输入框保留英文组合键所需宽度
         let settings_action_right =
             pixel(save_left, dpi) + pixel(save_width, dpi) - pixel(1, dpi) - 1;
         let mut positions = vec![
-            (ID_BASIC_TITLE, 0, 8, body_width, 20),
-            (ID_LANGUAGE_LABEL, 12, 54, 64, 20),
-            (ID_LANGUAGE, 80, 48, body_width - 92, 120),
-            (ID_DEFAULT_CONTAINER, 12, 92, body_width - 24, 24),
-            (ID_CLOSE_TO_TRAY, 12, 121, body_width - 24, 24),
-            (ID_AUTOSTART, 12, 150, body_width - 24, 24),
-            (ID_SHOW_ICONS, 12, 179, body_width - 24, 24),
-            (ID_PRIVACY, 12, 208, body_width - 24, 24),
+            (
+                ID_BASIC_TITLE,
+                12,
+                general.header,
+                inner_width,
+                HEADER_HEIGHT,
+            ),
+            (ID_LANGUAGE_LABEL, 12, general.top + 10, label_width, 32),
+            (
+                ID_LANGUAGE,
+                field_left,
+                general.top + 10,
+                body_width - field_left - 12,
+                120,
+            ),
             (
                 ID_HOTKEY_TITLE,
-                0,
-                256,
-                body_width - hotkey_enabled_width - 12,
-                20,
+                12,
+                shortcut.header,
+                inner_width - enabled_width - 8,
+                HEADER_HEIGHT,
             ),
-            (ID_HOTKEY_LABEL, 12, 302, hotkey_label_width, 20),
-            (
-                ID_HOTKEY_INPUT,
-                hotkey_input_left,
-                296,
-                save_left - 8 - hotkey_input_left,
-                32,
-            ),
-            (ID_HOTKEY_SAVE, save_left, 296, save_width, 32),
             (
                 ID_HOTKEY_ENABLED,
-                body_width - hotkey_enabled_width,
-                252,
-                hotkey_enabled_width,
-                24,
+                body_width - 12 - enabled_width,
+                shortcut.header,
+                enabled_width,
+                HEADER_HEIGHT,
             ),
-            (ID_PRESETS_TITLE, 0, 356, body_width - 88, 20),
-            (ID_PRESETS_SAVE, save_left, 350, save_width, 28),
-            (ID_VERSION_TITLE, 0, 478, body_width, 20),
-            (ID_VERSION_LABEL, 12, 514, about_value_left - 16, 20),
+            (ID_HOTKEY_LABEL, 12, shortcut.top + 12, label_width, 32),
+            (
+                ID_HOTKEY_INPUT,
+                field_left,
+                shortcut.top + 12,
+                save_left - 8 - field_left,
+                32,
+            ),
+            (ID_HOTKEY_SAVE, save_left, shortcut.top + 12, save_width, 32),
+            (
+                ID_PRESETS_TITLE,
+                12,
+                presets.header,
+                inner_width - save_width - 8,
+                HEADER_HEIGHT,
+            ),
+            (
+                ID_PRESETS_SAVE,
+                save_left,
+                presets.header,
+                save_width,
+                HEADER_HEIGHT,
+            ),
+            (
+                ID_VERSION_TITLE,
+                12,
+                about.header,
+                inner_width,
+                HEADER_HEIGHT,
+            ),
+            (
+                ID_VERSION_LABEL,
+                12,
+                about.top + 10,
+                about_value_left - 16,
+                20,
+            ),
             (
                 ID_VERSION,
                 about_value_left,
-                514,
+                about.top + 10,
                 body_width - about_value_left - 12,
                 20,
             ),
-            (ID_PROJECT_LABEL, 12, 538, about_value_left - 16, 20),
+            (
+                ID_PROJECT_LABEL,
+                12,
+                about.top + 36,
+                about_value_left - 16,
+                20,
+            ),
             (
                 ID_PROJECT_LINK,
                 about_value_left,
-                538,
+                about.top + 36,
                 body_width - about_value_left - 12,
                 20,
             ),
         ];
+        // Tab 顺序与行顺序使用同一份配置，提示按钮有独立的点击区域
+        let row_height = 26;
+        let info_gap = pixel(2, dpi);
+        let max_width = pixel(inner_width, dpi) - pixel(row_height, dpi) - info_gap;
+        if self.autostart_width.is_none() {
+            self.autostart_width = ui_theme::checkbox_width(self.control(ID_AUTOSTART), dpi);
+        }
+        let autostart_width = self.autostart_width.unwrap_or(max_width).min(max_width);
+        for (index, id) in GENERAL_OPTIONS.into_iter().enumerate() {
+            let top = general.top + 55 + index as i32 * 28;
+            positions.push((id, 12, top, inner_width, row_height));
+            if id == ID_AUTOSTART {
+                positions.push((ID_AUTOSTART_INFO, 12, top, row_height, row_height));
+            }
+        }
         for index in 0..5 {
-            let input_left = 12 + index * (body_width - 16) / 5;
-            let input_right = 12 + (index + 1) * (body_width - 16) / 5 - 8;
+            let input_left = 12 + index * (inner_width + 8) / 5;
+            let input_right = 12 + (index + 1) * (inner_width + 8) / 5 - 8;
+            let width = input_right - input_left;
             positions.push((
                 ID_PRESET_LABEL + index,
                 input_left,
-                398,
-                input_right - input_left,
-                16,
+                presets.top + 8,
+                width,
+                18,
             ));
             positions.push((
                 ID_PRESET_INPUT + index,
                 input_left,
-                418,
-                input_right - input_left,
+                presets.top + 30,
+                width,
                 32,
             ));
         }
@@ -2905,8 +2966,11 @@ impl App {
                     pixel(height, dpi),
                 ];
                 debug_assert!(settings_body_control(id));
-                if id == ID_HOTKEY_ENABLED {
-                    bounds[0] = settings_action_right - bounds[2];
+                match id {
+                    ID_HOTKEY_ENABLED => bounds[0] = settings_action_right - bounds[2],
+                    ID_AUTOSTART => bounds[2] = autostart_width,
+                    ID_AUTOSTART_INFO => bounds[0] += autostart_width + info_gap,
+                    _ => {}
                 }
                 // 缓存请求尺寸，避免原生下拉框将展开高度折算为可见高度后反复移动
                 (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
@@ -3176,12 +3240,9 @@ impl App {
         self.switch_window_layout(mini, self.mini_horizontal)
     }
 
-    unsafe fn switch_window_layout(&mut self, mini: bool, horizontal: bool) -> bool {
+    unsafe fn resize_for_layout(&mut self, mini: bool, horizontal: bool) -> bool {
         let previous_mini = self.mini_mode;
         let previous_horizontal = self.mini_horizontal;
-        if previous_mini == mini && previous_horizontal == horizontal {
-            return true;
-        }
         self.cancel_picker();
         let capture = GetCapture();
         if capture == self.control(ID_SLIDER) || capture == self.control(ID_MINI_SLIDER) {
@@ -3272,8 +3333,6 @@ impl App {
             ));
             return false;
         }
-        self.settings_page = false;
-        set_button_selected(self.control(ID_SETTINGS), false);
         if !previous_mini || !mini {
             self.mini_detail = None;
         }
@@ -3282,6 +3341,25 @@ impl App {
         self.window_query.clear();
         self.layout_size = None;
         self.sync_mini_button();
+        true
+    }
+
+    unsafe fn switch_window_layout(&mut self, mini: bool, horizontal: bool) -> bool {
+        let previous_mini = self.mini_mode;
+        if previous_mini == mini && self.mini_horizontal == horizontal {
+            // 从迷你模式进入设置后，托盘的「打开」仍应明确切换到普通模式
+            if !self.settings_from_mini {
+                return true;
+            }
+            self.layout_size = None;
+        } else if !self.resize_for_layout(mini, horizontal) {
+            return false;
+        }
+        let from_settings = self.settings_page;
+        self.hide_path_tooltip();
+        self.settings_page = false;
+        self.settings_from_mini = false;
+        set_button_selected(self.control(ID_SETTINGS), false);
         if !previous_mini && mini {
             // 迷你模式不使用搜索框，释放候选标题和原生下拉列表
             self.windows = Vec::new();
@@ -3296,7 +3374,7 @@ impl App {
         if !previous_mini && mini {
             // 先清理已关闭的窗口，再为当前列表读取隐私名称和图标
             self.sync_mini_list();
-        } else if previous_mini && !mini {
+        } else if !mini {
             self.refresh_window_options();
         }
         self.update_mini_view();
@@ -3304,7 +3382,7 @@ impl App {
         SetFocus(self.control(
             if previous_mini && mini && self.current_mini_action_stage() >= 1 {
                 ID_MINI_ORIENTATION
-            } else if mini && self.mini_detail.is_some() {
+            } else if mini && (from_settings || self.mini_detail.is_some()) {
                 self.mini_focus_control()
             } else if self.mini_mode_button_visible() {
                 ID_MINI_MODE
@@ -3562,17 +3640,8 @@ impl App {
                     ID_TARGET => !self.settings_page && self.settings.show_window_name,
                     ID_SETTINGS => true,
                     ID_SELF_LABEL => !self.settings_page,
-                    ID_SETTINGS_TITLE..=ID_HOTKEY_ENABLED => self.settings_page,
-                    ID_BASIC_TITLE | ID_PRESETS_TITLE | ID_PRESETS_SAVE | ID_LANGUAGE_LABEL
-                    | ID_LANGUAGE | ID_DEFAULT_CONTAINER | ID_AUTOSTART | ID_VERSION_TITLE
-                    | ID_VERSION | ID_VERSION_LABEL | ID_PROJECT_LABEL | ID_PROJECT_LINK => {
-                        self.settings_page
-                    }
-                    id if (ID_PRESET_LABEL..ID_PRESET_LABEL + 5).contains(&id)
-                        || (ID_PRESET_INPUT..ID_PRESET_INPUT + 5).contains(&id) =>
-                    {
-                        self.settings_page
-                    }
+                    ID_SETTINGS_TITLE | ID_SETTINGS_BACK | ID_EXIT => self.settings_page,
+                    id if settings_body_control(id) => self.settings_page,
                     _ => !self.settings_page,
                 }
             };
@@ -3586,10 +3655,18 @@ impl App {
     }
 
     unsafe fn show_page(&mut self, settings: bool) {
-        if settings && self.mini_mode && !self.set_mini_mode(false) {
+        if settings && self.mini_mode {
+            // 设置页临时借用普通布局，保留迷你方向和各自的窗口位置
+            if !self.resize_for_layout(false, self.mini_horizontal) {
+                return;
+            }
+            self.settings_from_mini = true;
+        } else if !settings && self.settings_from_mini {
+            self.set_mini_mode(true);
             return;
         }
         self.cancel_picker();
+        self.hide_path_tooltip();
         if settings {
             self.clear_current_selection();
         }
@@ -3617,6 +3694,7 @@ impl App {
     }
 
     unsafe fn apply_language_text(&mut self) {
+        self.hide_path_tooltip();
         for control in &self.controls {
             if control.id == ID_TARGET && self.selected.is_some() {
                 continue;
@@ -3845,11 +3923,12 @@ impl App {
 
     unsafe fn save_current_settings(&mut self) -> Result<(), String> {
         self.remember_main_window_geometry();
+        let mini_mode = self.mini_mode || self.settings_from_mini;
         if self.settings.self_transparency == self.self_transparency
             && self.settings.main_window == self.last_main_window
             && self.settings.mini_window == self.last_mini_window
             && self.settings.mini_horizontal_window == self.last_mini_horizontal_window
-            && self.settings.mini_mode == self.mini_mode
+            && self.settings.mini_mode == mini_mode
             && self.settings.mini_horizontal == self.mini_horizontal
             && self.settings.mini_vertical_layout == self.mini_geometry_vertical
         {
@@ -3860,7 +3939,7 @@ impl App {
         settings.main_window = self.last_main_window;
         settings.mini_window = self.last_mini_window;
         settings.mini_horizontal_window = self.last_mini_horizontal_window;
-        settings.mini_mode = self.mini_mode;
+        settings.mini_mode = mini_mode;
         settings.mini_horizontal = self.mini_horizontal;
         settings.mini_vertical_layout = self.mini_geometry_vertical;
         settings.save()?;
@@ -3913,7 +3992,14 @@ impl App {
         SendMessageW(self.control(id), BM_GETCHECK, 0, 0) == BST_CHECKED as isize
     }
 
+    unsafe fn hide_path_tooltip(&self) -> bool {
+        self.path_tooltip.as_ref().is_some_and(|tip| tip.hide())
+    }
+
     unsafe fn sync_autostart(&mut self, requested: Option<bool>) {
+        // 切换语言或变更旧路径状态后重新测量标题
+        self.autostart_width = None;
+        self.layout_size = None;
         let control = self.control(ID_AUTOSTART);
         // 隔离实例使用单独的配置目录，但登录启动项仍由同一 Windows 用户共享
         if self.smoke {
@@ -4018,7 +4104,7 @@ impl App {
             let Some(value) = value else {
                 self.report_error(&format!(
                     "{} {} {}",
-                    tr("预设挡位", "Preset"),
+                    tr("预设档位", "Preset"),
                     index + 1,
                     tr(
                         "必须为 0 到 100 的整数",
@@ -4207,6 +4293,9 @@ impl App {
             }
             return;
         }
+        if self.hide_path_tooltip() {
+            return;
+        }
         if self.settings_page {
             self.show_page(false);
         } else if self.mini_mode && self.mini_detail.is_some() {
@@ -4234,6 +4323,7 @@ impl App {
         if close_to_tray {
             match self.ensure_tray() {
                 Ok(()) => {
+                    self.hide_path_tooltip();
                     for tooltip in [
                         self.topmost_tooltip.as_ref(),
                         self.picker_tooltip.as_ref(),
@@ -4476,6 +4566,7 @@ impl App {
             }
             (PopupRequest::Tray { .. }, MENU_OPEN) => self.show_window_mode(false),
             (PopupRequest::Tray { .. }, MENU_TOGGLE_MODE) => self.show_window_mode(!self.mini_mode),
+            (PopupRequest::Tray { .. }, MENU_SETTINGS) => self.show_window(true),
             (PopupRequest::Tray { .. }, MENU_EXIT) => self.close(true),
             _ => {}
         }
@@ -5233,6 +5324,9 @@ impl App {
                     ));
                 }
             }
+            EVENT_DISMISS_PATH => {
+                self.hide_path_tooltip();
+            }
             EVENT_SETTINGS_SCROLL => {
                 let mut client: RECT = zeroed();
                 let layout_current = GetClientRect(self.hwnd, &mut client) != 0
@@ -5538,12 +5632,20 @@ impl App {
                     }
                     ID_SETTINGS => self.show_page(!self.settings_page),
                     ID_SETTINGS_BACK => self.show_page(false),
+                    ID_AUTOSTART_INFO
+                        if self.settings_page && (parameter as u32 >> 16) == BN_CLICKED =>
+                    {
+                        if let Some(tooltip) = &self.path_tooltip {
+                            tooltip.copy_path();
+                        }
+                    }
                     ID_AUTOSTART
                         if self.settings_page
                             && (parameter as u32 >> 16) == BN_CLICKED
                             && IsWindowEnabled(self.control(ID_AUTOSTART)) != 0 =>
                     {
                         self.sync_autostart(Some(self.checked(ID_AUTOSTART)));
+                        self.layout();
                     }
                     ID_CLOSE_TO_TRAY => self.set_close_to_tray(),
                     ID_DEFAULT_CONTAINER => self.set_default_container(),
@@ -5613,6 +5715,7 @@ impl Drop for App {
             self.mini_tooltip = None;
             self.mini_open_tooltip = None;
             self.mini_orientation_tooltip = None;
+            self.path_tooltip = None;
             self.mini_list = None;
             self.settings_panel = None;
             ui_theme::set_window_badges(std::iter::empty());
@@ -6101,6 +6204,10 @@ unsafe extern "system" fn window_proc(
             if compact_menu::draw_item(item) {
                 return 1;
             }
+            if item.CtlType == ODT_STATIC && item.CtlID == ID_SETTINGS_TITLE as u32 {
+                ui_theme::draw_settings_title(item);
+                return 1;
+            }
             if item.CtlType == ODT_COMBOBOX && matches!(item.CtlID as i32, ID_WINDOWS | ID_LANGUAGE)
             {
                 ui_theme::draw_combo_item(item);
@@ -6115,6 +6222,8 @@ unsafe extern "system" fn window_proc(
                     ID_MINI_MODE => ButtonStyle::MiniMode,
                     ID_MINI_ORIENTATION => ButtonStyle::MiniOrientation,
                     ID_SETTINGS => ButtonStyle::Icon,
+                    ID_AUTOSTART_INFO => ButtonStyle::Info,
+                    ID_HOTKEY_SAVE | ID_PRESETS_SAVE => ButtonStyle::Save,
                     ID_SETTINGS_BACK | ID_MINI_BACK => ButtonStyle::Back,
                     ID_MINI_OPEN => ButtonStyle::OpenWindow,
                     ID_EXIT => ButtonStyle::Primary,
@@ -6350,6 +6459,9 @@ unsafe extern "system" fn window_proc(
             }
             return 0;
         }
+        WM_ACTIVATE if wparam as u16 == WA_INACTIVE as u16 => {
+            post(hwnd, EVENT_DISMISS_PATH, 0);
+        }
         WM_ACTIVATEAPP => {
             if wparam == 0 {
                 // 即使隐藏主窗口后原控件暂时保留焦点，外部应用也能使用恢复键
@@ -6392,6 +6504,9 @@ unsafe extern "system" fn window_proc(
                 .with(|redraw| redraw.defer(|| DefWindowProcW(hwnd, message, wparam, lparam)));
             if !state.is_null() && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == state as isize {
                 if let Ok(mut app) = (*state).try_borrow_mut() {
+                    if flags & SWP_NOMOVE == 0 || flags & SWP_HIDEWINDOW != 0 {
+                        app.hide_path_tooltip();
+                    }
                     app.remember_main_window_geometry();
                     if flags & SWP_NOZORDER == 0 {
                         app.sync_topmost_button();
@@ -6410,6 +6525,7 @@ unsafe extern "system" fn window_proc(
             if wparam != SIZE_MINIMIZED as usize {
                 layout_for_window_size(hwnd, state);
             } else {
+                post(hwnd, EVENT_DISMISS_PATH, 0);
                 MAIN_REDRAW.with(WindowRedraw::end_resize);
             }
             return 0;
@@ -6485,6 +6601,13 @@ unsafe extern "system" fn window_proc(
             let color = match id {
                 ID_VALUE => ACCENT,
                 ID_PROJECT_LINK => ACCENT,
+                ID_VERSION => TEXT,
+                id if (ID_PRESET_LABEL..ID_PRESET_LABEL + 5).contains(&id) => {
+                    ui_theme::SETTINGS_LABEL
+                }
+                ID_LANGUAGE_LABEL | ID_HOTKEY_LABEL | ID_PROJECT_LABEL | ID_VERSION_LABEL => {
+                    ui_theme::SETTINGS_LABEL
+                }
                 id if id == ID_HOTKEY_INPUT
                     || (ID_PRESET_INPUT..ID_PRESET_INPUT + 5).contains(&id) =>
                 {

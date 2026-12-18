@@ -27,7 +27,7 @@ pub enum State {
     OtherLocation,
 }
 
-fn current_exe() -> Result<PathBuf, String> {
+pub(crate) fn current_exe() -> Result<PathBuf, String> {
     std::env::current_exe().map_err(|error| {
         format!(
             "{} {error}",

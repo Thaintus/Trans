@@ -21,6 +21,8 @@ mod mini_list;
 #[cfg(windows)]
 mod mini_orientation_icon;
 #[cfg(windows)]
+mod path_tooltip;
+#[cfg(windows)]
 mod picker_overlay;
 #[cfg(windows)]
 mod presentation;
@@ -30,6 +32,8 @@ mod settings;
 mod settings_panel;
 #[cfg(windows)]
 mod taskbar;
+#[cfg(windows)]
+mod tooltip_surface;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

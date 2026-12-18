@@ -62,6 +62,7 @@ public static class TransSmokeNativeV1 {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string windowClass, string title);
     [DllImport("user32.dll")] public static extern IntPtr GetParent(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern bool IsWindowEnabled(IntPtr hwnd);
+    [DllImport("user32.dll", EntryPoint="GetWindowLongW")] public static extern int GetStyle(IntPtr hwnd, int index);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr hwnd);
     [DllImport("user32.dll")] static extern uint MapVirtualKey(uint key, uint type);
     [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr hwnd);
@@ -348,6 +349,24 @@ function Assert-EmptyHotkey([bool] $Enabled, [string] $Name) {
     Assert-Smoke ($text -eq '' -and $length -eq 0 -and $value -eq 0 -and $controlEnabled -eq $Enabled) $Name @{ text = $text; length = $length; hotkeyValue = $value; enabled = $controlEnabled }
 }
 
+function Assert-PathButton([string] $Caption, [string] $Name) {
+    # 仅检查按钮状态和位置，避免点击后覆盖用户剪贴板
+    $button = Get-Control 159
+    $bounds = [TransSmokeNativeV1]::Bounds($button)
+    $checkbox = [TransSmokeNativeV1]::Bounds((Get-Control 158))
+    $rightEdge = [TransSmokeNativeV1]::Bounds((Get-Control 143)).Right
+    $gap = $bounds.Left - $checkbox.Right
+    $dpi = [TransSmokeNativeV1]::GetDpiForWindow($button)
+    Assert-Smoke ((Get-Caption 159) -eq $Caption -and
+        [TransSmokeNativeV1]::IsWindowVisible($button) -and [TransSmokeNativeV1]::IsWindowEnabled($button) -and
+        ([TransSmokeNativeV1]::GetStyle($button, -16) -band 0x00010000) -ne 0 -and
+        $bounds.Top -eq $checkbox.Top -and $bounds.Bottom -eq $checkbox.Bottom -and
+        $gap -gt 0 -and $gap -le (4 * $dpi / 96) -and $bounds.Right -le $rightEdge) $Name @{
+        button = $bounds; checkbox = $checkbox; gap = $gap; rightEdge = $rightEdge; dpi = $dpi
+    }
+    return $bounds
+}
+
 function Save-Screenshot([string] $Name) {
     $path = Join-Path $artifactFullPath ($Name + '.png')
     $bounds = [TransSmokeNativeV1]::Bounds($root)
@@ -425,18 +444,30 @@ try {
     $minimumSettings = [TransSmokeNativeV1]::Minimum($root)
     Assert-Smoke ($minimumMain.MinTrackSize.X -eq $minimumSettings.MinTrackSize.X -and $minimumMain.MinTrackSize.Y -eq $minimumSettings.MinTrackSize.Y) 'same_minimum_dimensions' @{ width = $minimumSettings.MinTrackSize.X; height = $minimumSettings.MinTrackSize.Y }
     $initialSettingsBounds = [TransSmokeNativeV1]::Bounds($root)
-    [void][TransSmokeNativeV1]::SetWindowPos($root, [IntPtr]::Zero, 0, 0, $initialSettingsBounds.Width, [Math]::Max($initialSettingsBounds.Height, 860), 0x0006)
+    # 按实际控件位置补足高缩放下快捷键行缺少的高度，保留面板的 4 DIP 焦点留白
+    $initialHotkey = Get-Control 148
+    $hotkeyBottom = [TransSmokeNativeV1]::Bounds($initialHotkey).Bottom
+    $panelBottom = [TransSmokeNativeV1]::Bounds([TransSmokeNativeV1]::GetParent($initialHotkey)).Bottom
+    $focusMargin = [int][Math]::Ceiling(4 * [TransSmokeNativeV1]::GetDpiForWindow($root) / 96)
+    $missingHeight = [Math]::Max(0, $hotkeyBottom + $focusMargin - $panelBottom)
+    $expandedHeight = [Math]::Max($initialSettingsBounds.Height + $missingHeight, 860)
+    if (-not [TransSmokeNativeV1]::SetWindowPos($root, [IntPtr]::Zero, 0, 0, $initialSettingsBounds.Width, $expandedHeight, 0x0006)) {
+        throw 'Could not expand the settings viewport for the hotkey row'
+    }
     Start-Sleep -Milliseconds 180
 
     $languageCombo = Get-Control 153
     Assert-Smoke ([TransSmokeNativeV1]::Class($languageCombo) -eq 'ComboBox' -and [TransSmokeNativeV1]::Send($languageCombo, 0x0146, 0, 0) -eq 2 -and [TransSmokeNativeV1]::ComboItemText($languageCombo, 0) -eq '中文' -and [TransSmokeNativeV1]::ComboItemText($languageCombo, 1) -eq 'English') 'language_dropdown_has_two_choices'
     $languageBounds = [TransSmokeNativeV1]::Bounds($languageCombo)
     $trayBounds = [TransSmokeNativeV1]::Bounds((Get-Control 142))
+    $privacyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 144))
     $autostartBounds = [TransSmokeNativeV1]::Bounds($autostart)
     $iconsBounds = [TransSmokeNativeV1]::Bounds((Get-Control 143))
-    Assert-Smoke ($trayBounds.Bottom -le $autostartBounds.Top -and
-        $autostartBounds.Bottom -le $iconsBounds.Top -and
-        $autostartBounds.Left -eq $trayBounds.Left) 'autostart_between_tray_and_icons'
+    Assert-Smoke ($trayBounds.Bottom -le $privacyBounds.Top -and
+        $privacyBounds.Bottom -le $iconsBounds.Top -and
+        $iconsBounds.Bottom -le $autostartBounds.Top -and
+        $autostartBounds.Left -eq $trayBounds.Left) 'privacy_before_icons_and_autostart_last'
+    $infoBounds = Assert-PathButton '复制当前程序路径' 'path_button_aligned_chinese'
     $expectedLanguageHeight = [int][Math]::Round(32 * [TransSmokeNativeV1]::GetDpiForWindow($languageCombo) / 96)
     Assert-Smoke ($languageBounds.Bottom -le $trayBounds.Top -and [Math]::Abs($languageBounds.Height - $expectedLanguageHeight) -le 1) 'language_dropdown_is_first_configuration_row' @{ languageTop = $languageBounds.Top; languageBottom = $languageBounds.Bottom; trayTop = $trayBounds.Top; actualHeight = $languageBounds.Height; expectedHeight = $expectedLanguageHeight }
     Assert-EmptyHotkey $false 'empty_shortcut_chinese_disabled'
@@ -449,6 +480,8 @@ try {
     Assert-Smoke ([TransSmokeNativeV1]::Send($languageCombo, 0x0147, 0, 0) -eq 1 -and [TransSmokeNativeV1]::Send($languageCombo, 0x0157, 0, 0) -eq 0) 'language_dropdown_keyboard_commits_english'
     Assert-Smoke ((Get-Caption 140) -eq 'Settings' -and (Get-Caption 151) -eq 'General' -and (Get-Caption 146) -eq 'Exit Trans') 'switch_english_immediately'
     Assert-Smoke ((Get-Caption 158) -eq 'Start with Windows') 'autostart_caption_english'
+    $englishInfo = Assert-PathButton 'Copy current executable path' 'path_button_aligned_english'
+    Assert-Smoke ($englishInfo.Left -gt $infoBounds.Left) 'path_button_tracks_english_caption'
     Assert-Smoke (([IO.File]::ReadAllText($settingsPath)) -match '(?m)^language=en\r?$') 'english_language_saved'
     Assert-EmptyHotkey $false 'empty_shortcut_english_disabled'
     $emptyHotkeyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 148))
@@ -462,6 +495,12 @@ try {
     Assert-Smoke ((Get-Caption 140) -eq '设置' -and (Get-Caption 151) -eq '基础配置') 'switch_chinese_immediately'
     Assert-Smoke (([IO.File]::ReadAllText($settingsPath)) -match '(?m)^language=zh-CN\r?$') 'chinese_language_saved'
     Assert-EmptyHotkey $false 'empty_shortcut_switches_back_chinese'
+
+    $restoredInfo = Assert-PathButton '复制当前程序路径' 'path_button_aligned_after_language_reset'
+    Assert-Smoke ($infoBounds.Equals($restoredInfo)) 'path_button_returns_to_chinese_position'
+    Assert-Smoke ((Get-Caption 158) -eq '开机自启' -and
+        [TransSmokeNativeV1]::Send($autostart, 0x00F0, 0, 0) -eq 0 -and
+        -not [TransSmokeNativeV1]::IsWindowEnabled($autostart)) 'autostart_stays_disabled_after_language_reset'
 
     [TransSmokeNativeV1]::SetText((Get-Control 180), '17')
     $initialEnabled = [TransSmokeNativeV1]::Send((Get-Control 150), 0x00F0, 0, 0)

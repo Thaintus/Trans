@@ -17,6 +17,9 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod settings_title;
+pub(crate) use settings_title::draw_settings_title;
+
 const fn rgb(red: u32, green: u32, blue: u32) -> COLORREF {
     red | (green << 8) | (blue << 16)
 }
@@ -25,6 +28,7 @@ pub const BACKGROUND: COLORREF = rgb(255, 255, 255);
 pub const SURFACE: COLORREF = rgb(255, 255, 255);
 pub const TEXT: COLORREF = rgb(36, 46, 63);
 pub const MUTED: COLORREF = rgb(115, 127, 146);
+pub const SETTINGS_LABEL: COLORREF = rgb(83, 100, 125);
 pub const ACCENT: COLORREF = rgb(38, 108, 217);
 pub const ACCENT_SOFT: COLORREF = rgb(233, 241, 255);
 pub const BORDER: COLORREF = rgb(219, 226, 236);
@@ -195,6 +199,8 @@ pub enum ButtonStyle {
     Picker,
     Refresh,
     NameVisibility,
+    Info,
+    Save,
     Topmost,
     MiniMode,
     MiniOrientation,
@@ -621,6 +627,44 @@ unsafe fn paint_compact_checkbox(hwnd: HWND, dc: HDC, hovered: bool) {
     draw_compact_checkbox(hwnd, dc, rect, hovered);
 }
 
+fn checkbox_metrics(dpi: u32, right_aligned: bool) -> (i32, i32) {
+    if right_aligned {
+        (pixels(12, dpi), pixels(5, dpi))
+    } else {
+        (pixels(13, dpi), pixels(6, dpi))
+    }
+}
+
+// 复选框和提示图标共用单行文字的垂直居中方式，避免缩放后分别取整产生错位
+fn row_glyph(row: RECT, left: i32, side: i32) -> RECT {
+    let top = row.top + (row.bottom - row.top - side) / 2;
+    RECT {
+        left,
+        top,
+        right: left + side,
+        bottom: top + side,
+    }
+}
+
+// 使用和复选框绘制相同的字体和间距，提示按钮紧跟当前语言的实际文字
+pub(crate) unsafe fn checkbox_width(hwnd: HWND, dpi: u32) -> Option<i32> {
+    let dc = GetDC(hwnd);
+    if dc.is_null() {
+        return None;
+    }
+    let width = SavedDc::new(dc).and_then(|_saved| {
+        font_for(dc, hwnd);
+        let mut text = [0_u16; 128];
+        let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
+        let mut size: SIZE = zeroed();
+        let (side, gap) = checkbox_metrics(dpi, false);
+        (copied > 0 && GetTextExtentPoint32W(dc, text.as_ptr(), copied, &mut size) != 0)
+            .then_some(side + gap + size.cx + pixels(2, dpi))
+    });
+    ReleaseDC(hwnd, dc);
+    width
+}
+
 unsafe fn draw_compact_checkbox(hwnd: HWND, dc: HDC, rect: RECT, hovered: bool) -> bool {
     let Some(_saved) = SavedDc::new(dc) else {
         return false;
@@ -636,8 +680,7 @@ unsafe fn draw_compact_checkbox(hwnd: HWND, dc: HDC, rect: RECT, hovered: bool) 
     let mut text = [0_u16; 128];
     let copied = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
     font_for(dc, hwnd);
-    let side = pixels(if right_aligned { 12 } else { 13 }, dpi);
-    let gap = pixels(4, dpi);
+    let (side, gap) = checkbox_metrics(dpi, right_aligned);
     let text_left = if right_aligned {
         let mut size: SIZE = zeroed();
         GetTextExtentPoint32W(dc, text.as_ptr(), copied, &mut size);
@@ -649,12 +692,7 @@ unsafe fn draw_compact_checkbox(hwnd: HWND, dc: HDC, rect: RECT, hovered: bool) 
         left: text_left,
         ..rect
     };
-    let glyph = RECT {
-        left: text_left - gap - side,
-        top: rect.top + (rect.bottom - rect.top - side) / 2,
-        right: text_left - gap,
-        bottom: rect.top + (rect.bottom - rect.top - side) / 2 + side,
-    };
+    let glyph = row_glyph(rect, text_left - gap - side, side);
     let border = if !enabled {
         BORDER
     } else if checked || pressed || focused {
@@ -861,6 +899,25 @@ unsafe fn is_edit_control(hwnd: HWND) -> bool {
             .copied()
             .zip(*b"EDIT")
             .all(|(actual, expected)| actual == expected as u16 || actual == (expected + 32) as u16)
+}
+
+// 累计高精度滚轮增量，沿用系统的滚动行数
+pub(crate) unsafe fn wheel_scroll(remainder: &Cell<i32>, wparam: WPARAM) -> Option<(i32, u32)> {
+    let delta = (wparam >> 16) as u16 as i16 as i32;
+    let accumulated = remainder.get().saturating_add(delta);
+    let steps = accumulated / WHEEL_DELTA as i32;
+    remainder.set(accumulated % WHEEL_DELTA as i32);
+    if steps == 0 {
+        return None;
+    }
+    let mut lines = 3u32;
+    SystemParametersInfoW(
+        SPI_GETWHEELSCROLLLINES,
+        0,
+        (&mut lines as *mut u32).cast(),
+        0,
+    );
+    Some((steps, lines))
 }
 
 unsafe fn input_content_rect(hwnd: HWND, mut rect: RECT) -> RECT {
@@ -2422,6 +2479,46 @@ unsafe fn mini_mode_icon(dc: HDC, rect: RECT, dpi: u32, color: COLORREF, expand:
     draw_icon_lines(dc, rect, dpi, color, &lines);
 }
 
+unsafe fn info_icon(
+    dc: HDC,
+    rect: RECT,
+    dpi: u32,
+    color: COLORREF,
+    halo: Option<COLORREF>,
+    focused: bool,
+) {
+    let (side, _) = checkbox_metrics(dpi, false);
+    let left = rect.left + (rect.right - rect.left - side) / 2;
+    let glyph = row_glyph(rect, left, side);
+    if let Some(background) = halo {
+        draw_rounded_surface(
+            dc,
+            &inset(glyph, -pixels(3, dpi)),
+            side,
+            background,
+            focused.then_some((ACCENT, pixels(1, dpi))),
+        );
+    }
+    draw_rounded_surface(
+        dc,
+        &glyph,
+        (side + 1) / 2,
+        SURFACE,
+        Some((color, pixels(1, dpi))),
+    );
+    draw_icon_lines(
+        dc,
+        glyph,
+        dpi,
+        color,
+        &[
+            &[(0.0, -3.25), (0.0, -2.75)],
+            &[(-1.0, -0.25), (0.0, -0.25), (0.0, 3.0)],
+            &[(-1.2, 3.0), (1.2, 3.0)],
+        ],
+    );
+}
+
 unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selected: bool) -> bool {
     let Some(_saved) = SavedDc::new(item.hDC) else {
         return false;
@@ -2489,6 +2586,18 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
         }
         return true;
     }
+    if matches!(style, ButtonStyle::Info) {
+        fill(item.hDC, &item.rcItem, BACKGROUND);
+        let (foreground, halo) = if disabled {
+            (DISABLED_TEXT, None)
+        } else if pressed {
+            (ACCENT_PRESSED, Some(PRESSED))
+        } else {
+            (ACCENT, (hot || focused).then_some(HOVER))
+        };
+        info_icon(item.hDC, item.rcItem, dpi, foreground, halo, focused);
+        return true;
+    }
     // 名称行使用轻量图标按钮，常态不绘制外框或选中底色
     if matches!(style, ButtonStyle::NameVisibility) {
         fill(item.hDC, &item.rcItem, BACKGROUND);
@@ -2524,6 +2633,14 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
             ACCENT
         };
         (background, background, SURFACE)
+    } else if matches!(style, ButtonStyle::Save) {
+        if pressed {
+            (PRESSED, ACCENT, ACCENT_PRESSED)
+        } else if hot {
+            (PICKER_HOVER, ACCENT, ACCENT_HOVER)
+        } else {
+            (ACCENT_SOFT, PICKER_BORDER, ACCENT_HOVER)
+        }
     } else if picker {
         if pressed {
             (ACCENT, ACCENT_PRESSED, SURFACE)
@@ -3717,6 +3834,92 @@ mod rendering_tests {
                 }
                 DeleteDC(self.dc);
             }
+        }
+    }
+
+    unsafe fn title_sample(dpi: u32, title: &str) -> (Canvas, i32) {
+        title_sample_with_face(dpi, title, windows_sys::core::w!("Microsoft YaHei UI"))
+    }
+
+    unsafe fn title_sample_with_face(dpi: u32, title: &str, face: *const u16) -> (Canvas, i32) {
+        let width = pixels(140, dpi);
+        let canvas = Canvas::new(width, pixels(32, dpi), SENTINEL);
+        let font = CreateFontW(
+            -pixels(20, dpi),
+            0,
+            0,
+            0,
+            FW_SEMIBOLD as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET as u32,
+            OUT_TT_ONLY_PRECIS as u32,
+            0,
+            CLEARTYPE_QUALITY as u32,
+            (DEFAULT_PITCH | FF_DONTCARE) as u32,
+            face,
+        );
+        assert!(!font.is_null());
+        let text: Vec<_> = title.encode_utf16().collect();
+        let mut size = SIZE::default();
+        let previous = SelectObject(canvas.dc, font);
+        GetTextExtentPoint32W(canvas.dc, text.as_ptr(), 1, &mut size);
+        SelectObject(canvas.dc, previous);
+        settings_title::paint(canvas.dc, canvas.rect(), font, &text);
+        assert_ne!(DeleteObject(font), 0);
+        (canvas, size.cx)
+    }
+
+    #[test]
+    fn settings_title_ink_stays_aligned_across_dpi_changes() {
+        let _serial = GDI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _graphics = GdiPlusSession::new().expect("GDI+ startup failed");
+        unsafe {
+            for dpi in [96, 120, 144, 168, 192, 216, 240, 288, 384, 96] {
+                let (canvas, advance) = title_sample(dpi, "设置");
+                let mut spans = [(canvas.height, -1); 2];
+                for (i, pixel) in canvas.pixels().into_iter().enumerate() {
+                    // 以主要笔画为准，不把抗锯齿产生的浅色边缘算入高度
+                    let luminance =
+                        54 * (pixel >> 16) + 183 * ((pixel >> 8) & 255) + 19 * (pixel & 255);
+                    if luminance < 128 * 256 {
+                        let x = i as i32 % canvas.width;
+                        let y = i as i32 / canvas.width;
+                        let span = &mut spans[usize::from(x >= advance)];
+                        span.0 = span.0.min(y);
+                        span.1 = span.1.max(y);
+                    }
+                }
+                let height = spans[0].1 - spans[0].0 + 1;
+                assert!(
+                    height >= pixels(16, dpi) && height <= pixels(21, dpi),
+                    "{dpi}: {spans:?}"
+                );
+                assert_eq!(spans[0], spans[1], "{dpi} DPI");
+                println!("{dpi} DPI: {spans:?}, height={height}");
+            }
+        }
+    }
+
+    #[test]
+    fn settings_title_english_keeps_native_rendering_and_chinese_has_fallback() {
+        let _serial = GDI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        unsafe {
+            let english = title_sample(96, "Settings").0.pixels();
+            let native = title_sample(96, "设置").0.pixels();
+            let latin = windows_sys::core::w!("Arial");
+            let substitute = title_sample_with_face(96, "设置", latin).0.pixels();
+            assert!(english.iter().any(|&p| p != dib_color(BACKGROUND)));
+            assert!(native.iter().any(|&p| p != dib_color(BACKGROUND)));
+            let _graphics = GdiPlusSession::new().expect("GDI+ startup failed");
+            assert!(english == title_sample(96, "Settings").0.pixels());
+            assert!(native != title_sample(96, "设置").0.pixels());
+            assert!(substitute == title_sample_with_face(96, "设置", latin).0.pixels());
         }
     }
 
