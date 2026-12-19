@@ -1623,6 +1623,8 @@ pub fn run() -> Result<(), String> {
                     )
                 ));
             }
+            // 在快捷键和对话框导航消费按键之前记录按钮焦点的输入来源
+            ui_theme::update_button_focus_cues(hwnd, &message);
             if message.message == WM_KEYDOWN && message.wParam == VK_ESCAPE as usize {
                 let (owned, composing, editing_hotkey, registered_escape) = {
                     let app = state.borrow();

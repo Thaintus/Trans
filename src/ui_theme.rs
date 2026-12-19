@@ -10,10 +10,11 @@ use windows_sys::Win32::Graphics::GdiPlus as gdip;
 use windows_sys::Win32::UI::Controls::*;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, GetFocus, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    GetCapture, GetFocus, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::Shell::{
-    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass,
+    DefSubclassProc, GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass, SUBCLASSPROC,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -59,6 +60,7 @@ const TRACKBAR_LAST_CENTER: *const u16 = windows_sys::core::w!("Trans.Ui.Trackba
 thread_local! {
     static WINDOW_BADGES: RefCell<HashMap<usize, WindowBadges>> = RefCell::new(HashMap::new());
     static GDIPLUS_READY: Cell<bool> = const { Cell::new(false) };
+    static BUTTON_FOCUS_CUES: Cell<bool> = const { Cell::new(true) };
     static TRACKBAR_PROBE: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -470,15 +472,49 @@ unsafe fn font_for(hdc: HDC, hwnd: HWND) {
     }
 }
 
-unsafe fn hovered(hwnd: HWND) -> bool {
+// 只调整自绘按钮和复选框的焦点提示，保留实际焦点及系统的键盘提示设置
+pub unsafe fn update_button_focus_cues(root: HWND, msg: &MSG) {
+    let show = match (msg.message, msg.wParam as u16) {
+        (
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_NCLBUTTONDOWN
+            | WM_POINTERDOWN,
+            _,
+        ) => false,
+        (
+            WM_KEYDOWN,
+            VK_TAB | VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN | VK_SPACE | VK_RETURN | VK_ESCAPE,
+        ) => true,
+        _ => return,
+    };
+    if BUTTON_FOCUS_CUES.get() == show || (msg.hwnd != root && IsChild(root, msg.hwnd) == 0) {
+        return;
+    }
+    BUTTON_FOCUS_CUES.set(show);
+
+    // 再次点击已聚焦按钮或原地按空格时，系统不会重新发送焦点消息
+    let focus = GetFocus();
+    if focus.is_null() {
+        return;
+    }
+    if button_hover_state(focus).is_some()
+        || subclass_data(
+            focus,
+            Some(compact_checkbox_proc),
+            COMPACT_CHECKBOX_SUBCLASS,
+        )
+        .is_some()
+    {
+        InvalidateRect(focus, null(), 0);
+    }
+}
+
+unsafe fn subclass_data(hwnd: HWND, proc: SUBCLASSPROC, id: usize) -> Option<usize> {
     let mut data = 0;
-    GetWindowSubclass(
-        hwnd,
-        Some(button_hover_proc),
-        BUTTON_HOVER_SUBCLASS,
-        &mut data,
-    ) != 0
-        && data != 0
+    (GetWindowSubclass(hwnd, proc, id, &mut data) != 0).then_some(data)
+}
+
+unsafe fn button_hover_state(hwnd: HWND) -> Option<bool> {
+    subclass_data(hwnd, Some(button_hover_proc), BUTTON_HOVER_SUBCLASS).map(|data| data != 0)
 }
 
 pub unsafe fn install_button_hover(hwnd: HWND) -> bool {
@@ -673,8 +709,10 @@ unsafe fn draw_compact_checkbox(hwnd: HWND, dc: HDC, rect: RECT, hovered: bool) 
     let enabled = IsWindowEnabled(hwnd) != 0;
     let checked = SendMessageW(hwnd, BM_GETCHECK, 0, 0) != BST_UNCHECKED as isize;
     let pressed = SendMessageW(hwnd, BM_GETSTATE, 0, 0) as u32 & BST_PUSHED != 0;
-    let focused =
-        enabled && GetFocus() == hwnd && checkbox_parent_ui_state(hwnd) & UISF_HIDEFOCUS == 0;
+    let focused = enabled
+        && BUTTON_FOCUS_CUES.get()
+        && GetFocus() == hwnd
+        && checkbox_parent_ui_state(hwnd) & UISF_HIDEFOCUS == 0;
     let right_aligned = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & BS_RIGHT as u32 != 0;
     // 复选框和按钮使用程序内置的短标签，不包含外部窗口标题
     let mut text = [0_u16; 128];
@@ -2526,9 +2564,11 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
     let dpi = GetDpiForWindow(item.hwndItem).max(96);
     let disabled = item.itemState & (ODS_DISABLED | ODS_GRAYED) != 0;
     let pressed = item.itemState & ODS_SELECTED != 0;
-    let hot = !disabled && hovered(item.hwndItem);
-    let focused =
-        !disabled && item.itemState & ODS_FOCUS != 0 && item.itemState & ODS_NOFOCUSRECT == 0;
+    let hot = !disabled && button_hover_state(item.hwndItem) == Some(true);
+    let focused = !disabled
+        && BUTTON_FOCUS_CUES.get()
+        && item.itemState & ODS_FOCUS != 0
+        && item.itemState & ODS_NOFOCUSRECT == 0;
     if matches!(style, ButtonStyle::Topmost) {
         fill(item.hDC, &item.rcItem, BACKGROUND);
         // 置顶状态通过图钉内部填色区分，按钮底色只响应交互状态
@@ -2541,7 +2581,7 @@ unsafe fn draw_button_content(item: &DRAWITEMSTRUCT, style: ButtonStyle, selecte
         } else {
             SURFACE
         };
-        let border = if focused { TEXT } else { BORDER };
+        let border = if focused { ACCENT } else { BORDER };
         draw_rounded_surface(
             item.hDC,
             &inset(item.rcItem, pixels(1, dpi)),
@@ -4070,6 +4110,70 @@ mod rendering_tests {
         }
     }
 
+    const BUTTON_STYLES: [(&str, ButtonStyle); 13] = [
+        ("picker", ButtonStyle::Picker),
+        ("refresh", ButtonStyle::Refresh),
+        ("eye", ButtonStyle::NameVisibility),
+        ("info", ButtonStyle::Info),
+        ("save", ButtonStyle::Save),
+        ("topmost", ButtonStyle::Topmost),
+        ("mini", ButtonStyle::MiniMode),
+        ("mini orientation", ButtonStyle::MiniOrientation),
+        ("back", ButtonStyle::Back),
+        ("open window", ButtonStyle::OpenWindow),
+        ("primary", ButtonStyle::Primary),
+        ("secondary", ButtonStyle::Secondary),
+        ("settings", ButtonStyle::Icon),
+    ];
+
+    #[test]
+    fn mouse_focus_preserves_button_appearance_and_keyboard_focus_is_visible() {
+        let _serial = GDI_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let _graphics = GdiPlusSession::new().expect("GDI+ startup failed");
+        let render = |style, selected, state, cues| unsafe {
+            let canvas = Canvas::new(32, 32, SENTINEL);
+            let item = DRAWITEMSTRUCT {
+                CtlType: ODT_BUTTON,
+                itemAction: ODA_DRAWENTIRE,
+                itemState: state,
+                hDC: canvas.dc,
+                rcItem: canvas.rect(),
+                ..zeroed()
+            };
+            let previous = BUTTON_FOCUS_CUES.replace(cues);
+            draw_button(&item, style, selected);
+            BUTTON_FOCUS_CUES.set(previous);
+            canvas.pixels()
+        };
+        for (name, style) in BUTTON_STYLES {
+            for selected in [false, true] {
+                let idle = render(style, selected, 0, true);
+                assert!(
+                    render(style, selected, ODS_FOCUS, false) == idle,
+                    "{name}: mouse"
+                );
+                assert!(
+                    render(style, selected, ODS_FOCUS | ODS_NOFOCUSRECT, true) == idle,
+                    "{name}: hidden"
+                );
+                if !selected {
+                    assert!(
+                        render(style, false, ODS_FOCUS, true) != idle,
+                        "{name}: keyboard"
+                    );
+                }
+            }
+        }
+        // 图钉与横竖切换按钮在同一排，键盘聚焦时顶部直线段应同色
+        let top_edge = 32 + 16;
+        assert_eq!(
+            render(ButtonStyle::Topmost, true, ODS_FOCUS, true)[top_edge],
+            render(ButtonStyle::MiniOrientation, false, ODS_FOCUS, true)[top_edge]
+        );
+    }
+
     #[test]
     fn all_button_styles_match_direct_drawing_after_repeated_resizing() {
         let _serial = GDI_TEST_LOCK
@@ -4077,17 +4181,7 @@ mod rendering_tests {
             .unwrap_or_else(|error| error.into_inner());
         let _graphics = GdiPlusSession::new().expect("GDI+ startup failed");
         unsafe {
-            for (name, style) in [
-                ("picker", ButtonStyle::Picker),
-                ("refresh", ButtonStyle::Refresh),
-                ("eye", ButtonStyle::NameVisibility),
-                ("mini", ButtonStyle::MiniMode),
-                ("mini orientation", ButtonStyle::MiniOrientation),
-                ("back", ButtonStyle::Back),
-                ("primary", ButtonStyle::Primary),
-                ("secondary", ButtonStyle::Secondary),
-                ("settings", ButtonStyle::Icon),
-            ] {
+            for (name, style) in BUTTON_STYLES {
                 for size in [32, 24, 44, 32] {
                     for state in [0, ODS_DISABLED, ODS_SELECTED] {
                         let reference = Canvas::new(80, 72, SENTINEL);
