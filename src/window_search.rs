@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use crate::localization::tr;
 use crate::window_control::{ChangedWindowInfo, WindowInfo};
@@ -29,7 +30,12 @@ pub fn filter_windows<'a>(
             if terms.is_empty() {
                 return true;
             }
-            let title = window.title.to_lowercase();
+            // ASCII 标题按字节忽略大小写，其他标题保留完整的 Unicode 小写转换
+            let title = if window.title.is_ascii() {
+                Cow::Borrowed(window.title.as_ref())
+            } else {
+                Cow::Owned(window.title.to_lowercase())
+            };
             let mut pid = None;
             terms.iter().all(|(term, numeric)| {
                 fuzzy_match(&title, term)
@@ -42,17 +48,25 @@ pub fn filter_windows<'a>(
         })
 }
 
-pub fn display_title(window: &WindowInfo) -> Cow<'_, str> {
+pub fn display_title(window: &WindowInfo) -> Rc<str> {
     if window.title.trim().is_empty() {
         tr("无标题窗口", "Untitled window").into()
     } else if window.title.contains(['\r', '\n', '\t']) {
         window.title.replace(['\r', '\n', '\t'], " ").into()
     } else {
-        Cow::Borrowed(&window.title)
+        Rc::clone(&window.title)
     }
 }
 
 fn fuzzy_match(text: &str, query: &str) -> bool {
+    if query.is_ascii() {
+        let mut remaining = text.bytes();
+        return query.bytes().all(|wanted| {
+            remaining
+                .by_ref()
+                .any(|actual| actual.eq_ignore_ascii_case(&wanted))
+        });
+    }
     let mut remaining = text.chars();
     query
         .chars()
@@ -62,6 +76,8 @@ fn fuzzy_match(text: &str, query: &str) -> bool {
 #[test]
 fn fuzzy_search_preserves_character_order_and_multiplicity() {
     let title = "应用 A😀A";
+    assert!(fuzzy_match("Window 123", "wD13"));
+    assert!(!fuzzy_match("Window 123", "dw31"));
     for term in ["", "应用", "应😀", "AA", "A😀A"] {
         assert!(fuzzy_match(title, term), "{term}");
     }

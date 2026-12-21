@@ -3,8 +3,10 @@ use std::mem::zeroed;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::Controls::{
-    ShowScrollBar, HDM_GETITEMCOUNT, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_SCROLL,
-    LVM_SETCOLUMNWIDTH, LVM_SETITEMTEXTW,
+    ShowScrollBar, HDM_GETITEMCOUNT, LVIF_IMAGE, LVIF_INDENT, LVIF_PARAM, LVIF_TEXT, LVIS_FOCUSED,
+    LVIS_SELECTED, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
+    LVM_INSERTITEMW, LVM_SCROLL, LVM_SETCOLUMNWIDTH, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
+    LVNI_FOCUSED, LVNI_SELECTED,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetScrollPos, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_STYLE,
@@ -57,6 +59,76 @@ pub fn percent_text(percent: u8) -> [u16; 5] {
 
 pub unsafe fn set_list_percent(hwnd: HWND, row: usize, percent: u8) -> bool {
     set_cell(hwnd, row, 1, &mut percent_text(percent))
+}
+
+pub unsafe fn set_list_pid(hwnd: HWND, row: usize, pid: u32) -> bool {
+    let mut text = [0u16; 11];
+    let mut start = text.len() - 1;
+    let mut value = pid;
+    loop {
+        start -= 1;
+        text[start] = u16::from(b'0') + (value % 10) as u16;
+        value /= 10;
+        if value == 0 {
+            return set_cell(hwnd, row, 2, &mut text[start..]);
+        }
+    }
+}
+
+// 两个列表按行复制文本，同一轮插入只需一份 UTF-16 缓冲区
+pub unsafe fn insert_row(
+    list: HWND,
+    row: usize,
+    window: HWND,
+    image: i32,
+    title: &str,
+    text: &mut Vec<u16>,
+) -> bool {
+    text.clear();
+    text.extend(title.encode_utf16().chain([0]));
+    let item = LVITEMW {
+        mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | LVIF_INDENT,
+        iItem: row as i32,
+        pszText: text.as_mut_ptr(),
+        lParam: window as isize,
+        iImage: image,
+        ..zeroed()
+    };
+    SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const LVITEMW as isize) == row as isize
+}
+
+// 主列表和迷你列表均为单选，已有选择和焦点一致时不再清空重设
+pub unsafe fn select_row(list: HWND, index: Option<usize>) {
+    let mask = LVIS_SELECTED | LVIS_FOCUSED;
+    let matches = if let Some(index) = index {
+        SendMessageW(list, LVM_GETITEMSTATE, index, mask as isize) as u32 == mask
+    } else {
+        [LVNI_SELECTED, LVNI_FOCUSED]
+            .into_iter()
+            .all(|flag| SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, flag as isize) < 0)
+    };
+    if matches {
+        return;
+    }
+    let mut item = LVITEMW {
+        stateMask: mask,
+        ..zeroed()
+    };
+    SendMessageW(
+        list,
+        LVM_SETITEMSTATE,
+        usize::MAX,
+        &item as *const LVITEMW as isize,
+    );
+    if let Some(index) = index {
+        item.state = mask;
+        SendMessageW(
+            list,
+            LVM_SETITEMSTATE,
+            index,
+            &item as *const LVITEMW as isize,
+        );
+    }
 }
 
 pub unsafe fn set_list_cell(hwnd: HWND, row: usize, column: i32, value: &str) -> bool {

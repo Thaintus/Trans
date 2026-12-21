@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::container_frame::{self, ContainerFrame};
 use crate::localization::tr;
 use crate::taskbar::ContainerTaskbarGroup;
-use crate::window_control::{window_is_topmost, WindowInfo};
+use crate::window_control::{changed_title, window_is_topmost, WindowInfo};
 use crate::window_topmost;
 
 static CONTAINER_CLASS: OnceLock<Result<(), u32>> = OnceLock::new();
@@ -101,7 +101,7 @@ struct ContainerState {
     target_restore_pending: Cell<bool>,
     activation_pending: Cell<bool>,
     transparency: Cell<u8>,
-    title: RefCell<String>,
+    title: RefCell<Rc<str>>,
     icons: ContainerIcons,
     taskbar_group: RefCell<Option<ContainerTaskbarGroup>>,
 }
@@ -641,17 +641,17 @@ unsafe fn set_host_transitions_disabled(host: HWND, disabled: bool) -> Result<()
 impl ContainerState {
     unsafe fn sync_title(&self, host: HWND) {
         let mut buffer = [0u16; 1024];
+        SetLastError(0);
         let count = GetWindowTextW(self.target.hwnd, buffer.as_mut_ptr(), buffer.len() as i32);
-        let title = &buffer[..count.max(0) as usize];
-        // 直接比较 UTF-16，移动或缩放时不为未变化的标题分配字符串
-        if self.title.borrow().encode_utf16().eq(title.iter().copied()) {
+        if count == 0 && GetLastError() != 0 {
             return;
         }
-        let title = String::from_utf16_lossy(title);
-        if *self.title.borrow() != title {
+        let title = changed_title(&self.title.borrow(), &buffer[..count.max(0) as usize]);
+        if let Some(title) = title {
             let text = wide(&title);
-            self.title.replace(title);
-            SetWindowTextW(host, text.as_ptr());
+            if SetWindowTextW(host, text.as_ptr()) != 0 {
+                self.title.replace(title);
+            }
         }
     }
 
@@ -1294,7 +1294,7 @@ impl WindowContainer {
             let mut state = ContainerState {
                 host_nonce: nonce,
                 target: WindowInfo {
-                    title: String::new(),
+                    title: Rc::default(),
                     ..*window
                 },
                 property: ownership_property.to_vec(),

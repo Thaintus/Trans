@@ -58,7 +58,7 @@ impl WindowKey {
 
 struct PrivateName {
     cookie: usize,
-    title: [u8; 7],
+    title: Rc<str>,
 }
 
 pub(crate) struct PrivacyNames {
@@ -90,7 +90,7 @@ impl PrivacyNames {
     }
 
     // 独立 cookie 在未登记到已登记的切换中保持不变，不依赖控制器 token
-    pub(crate) fn title(&mut self, window: &WindowInfo, _token: usize) -> Result<String, String> {
+    pub(crate) fn title(&mut self, window: &WindowInfo) -> Result<Rc<str>, String> {
         let key = WindowKey::of(window);
         if !key.matches() {
             return Err(tr(
@@ -102,7 +102,7 @@ impl PrivacyNames {
         if let Some(name) = self.names.get(&key) {
             let cookie = unsafe { GetPropW(window.hwnd, self.property_name.as_ptr()) };
             if cookie as usize == name.cookie && key.matches() {
-                return Ok(name.title.into_iter().map(char::from).collect());
+                return Ok(Rc::clone(&name.title));
             }
         }
         let title = self.unused_name()?;
@@ -143,8 +143,17 @@ impl PrivacyNames {
             }
         }
         self.used_names.insert(title);
-        self.names.insert(key, PrivateName { cookie, title });
-        Ok(title.into_iter().map(char::from).collect())
+        let title: Rc<str> = std::str::from_utf8(&title)
+            .expect("隐私代号仅含 ASCII")
+            .into();
+        self.names.insert(
+            key,
+            PrivateName {
+                cookie,
+                title: Rc::clone(&title),
+            },
+        );
+        Ok(title)
     }
 
     fn unused_name(&self) -> Result<[u8; 7], String> {

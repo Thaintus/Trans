@@ -1,8 +1,8 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::fmt::Write;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{
@@ -33,7 +33,8 @@ use crate::path_tooltip::PathTooltip;
 use crate::picker_overlay::PickerOverlay;
 use crate::presentation::{IconList, PrivacyNames};
 use crate::settings::{Settings, WindowGeometry, MAX_SELF_TRANSPARENCY};
-use crate::settings_panel::{SettingsPanel, HEADER_HEIGHT};
+use crate::settings_panel::{SettingsPanel, GENERAL_ROWS, HEADER_HEIGHT, OPTION_PITCH};
+use crate::taskbar::TaskbarList;
 use crate::tray::{self, TrayIcon};
 use crate::ui_theme::{self, ButtonStyle, ACCENT, MUTED, TEXT};
 use crate::window_control::{self, same_window, ChangedWindowInfo, WindowController, WindowInfo};
@@ -82,6 +83,7 @@ const EVENT_MINI_ACTIVATE: usize = 33;
 const EVENT_REDRAW: usize = 34;
 const EVENT_TOPMOST_SYNC: usize = 35;
 const EVENT_DISMISS_PATH: usize = 36;
+const EVENT_HIDE_FROM_TASKBAR: usize = 37;
 const HOTKEY_RESTORE: i32 = 1;
 const PLAIN_ESCAPE: Hotkey = Hotkey {
     modifiers: 0,
@@ -134,14 +136,16 @@ const ID_AUTOSTART: i32 = 158;
 const ID_AUTOSTART_INFO: i32 = 159;
 const ID_PRESETS_TITLE: i32 = 160;
 const ID_PRESETS_SAVE: i32 = 161;
+const ID_HIDE_FROM_TASKBAR: i32 = 162;
 const ID_PROJECT_LABEL: i32 = 164;
 const ID_PROJECT_LINK: i32 = 165;
 const PROJECT_URL: &str = "https://github.com/Thaintus/Trans";
 const ID_PRESET_LABEL: i32 = 170;
 const ID_PRESET_INPUT: i32 = 180;
-const GENERAL_OPTIONS: [i32; 5] = [
+const GENERAL_OPTIONS: [i32; GENERAL_ROWS] = [
     ID_DEFAULT_CONTAINER,
     ID_CLOSE_TO_TRAY,
+    ID_HIDE_FROM_TASKBAR,
     ID_PRIVACY,
     ID_SHOW_ICONS,
     ID_AUTOSTART,
@@ -189,8 +193,12 @@ thread_local! {
     // 消息循环重入时也能按接收瞬间的菜单和快捷键状态分派
     static POPUP_OPEN: Cell<bool> = const { Cell::new(false) };
     static EXIT_PENDING: Cell<bool> = const { Cell::new(false) };
+    // Explorer 可在 COM 调用期间同步通知，登记消息独立于 App 借用
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_BUTTON_CREATED: Cell<u32> = const { Cell::new(0) };
+    static TASKBAR_HIDE_PENDING: Cell<bool> = const { Cell::new(false) };
     static RESTORE_BINDING: Cell<Option<RestoreBinding>> = const { Cell::new(None) };
-    static DEFERRED_EVENTS: RefCell<VecDeque<(HWND, usize, isize)>> = const { RefCell::new(VecDeque::new()) };
+    static DEFERRED_EVENTS: RefCell<Vec<(HWND, usize, isize)>> = const { RefCell::new(Vec::new()) };
     static INTERACTION_VERSION: Cell<usize> = const { Cell::new(0) };
     static PICKER_VERSION: Cell<usize> = const { Cell::new(0) };
     static PICKER_CAPTURE: Cell<usize> = const { Cell::new(0) };
@@ -330,7 +338,11 @@ impl Drop for LayoutScope {
 
 impl Drop for DeferredEventFlush {
     fn drop(&mut self) {
-        if self.state.is_null() {
+        // 普通消息没有延迟事件或待补绘区域时，无需再次查询原生窗口
+        if self.state.is_null()
+            || (DEFERRED_EVENTS.with_borrow(Vec::is_empty)
+                && !(self.flush_redraw && MAIN_REDRAW.with(WindowRedraw::pending)))
+        {
             return;
         }
         unsafe {
@@ -340,14 +352,17 @@ impl Drop for DeferredEventFlush {
             let valid = IsWindow(self.hwnd) != 0
                 && GetWindowLongPtrW(self.hwnd, GWLP_USERDATA) == self.state as isize;
             let mut notification_post_failed = false;
-            DEFERRED_EVENTS.with(|events| {
-                let mut events = events.borrow_mut();
-                let mut remaining = VecDeque::new();
-                while let Some((hwnd, event, parameter)) = events.pop_front() {
+            DEFERRED_EVENTS.with_borrow_mut(|events| {
+                events.retain(|&(hwnd, event, parameter)| {
                     if hwnd != self.hwnd {
-                        remaining.push_back((hwnd, event, parameter));
-                    } else if valid && PostMessageW(hwnd, APP_EVENT, event, parameter) == 0 {
+                        return true;
+                    }
+                    if valid && PostMessageW(hwnd, APP_EVENT, event, parameter) == 0 {
                         match event {
+                            EVENT_HIDE_FROM_TASKBAR => TASKBAR_HIDE_PENDING.set(false),
+                            EVENT_TARGET_ACTIVITY => {
+                                WindowEvents::notification_failed(hwnd, TARGET_ACTIVITY_MESSAGE)
+                            }
                             EVENT_LAYOUT => {
                                 // 失败通知不占住布局队列，保留失效状态供后续真实事件重试
                                 LAYOUT_PENDING.with(|pending| pending.set(false));
@@ -361,8 +376,8 @@ impl Drop for DeferredEventFlush {
                             _ => {}
                         }
                     }
-                }
-                *events = remaining;
+                    false
+                });
             });
             // 重投队列后再补绘，绘制回调不能重入队列或应用状态借用
             if valid && self.flush_redraw && !notification_post_failed {
@@ -671,6 +686,7 @@ fn settings_body_control(id: i32) -> bool {
         ID_BASIC_TITLE
             | ID_DEFAULT_CONTAINER
             | ID_CLOSE_TO_TRAY
+            | ID_HIDE_FROM_TASKBAR
             | ID_AUTOSTART
             | ID_AUTOSTART_INFO
             | ID_SHOW_ICONS
@@ -714,6 +730,7 @@ fn control_caption(id: i32) -> Option<&'static str> {
         ID_BASIC_TITLE => tr("基础配置", "General"),
         ID_DEFAULT_CONTAINER => tr("默认启用独立容器", "Use containers by default"),
         ID_CLOSE_TO_TRAY => tr("关闭至托盘", "Close to tray"),
+        ID_HIDE_FROM_TASKBAR => tr("隐藏任务栏", "Hide from taskbar"),
         ID_AUTOSTART => tr("开机自启", "Start with Windows"),
         ID_AUTOSTART_INFO => tr("复制当前程序路径", "Copy current executable path"),
         ID_SHOW_ICONS => tr("展示图标", "Show icons"),
@@ -1201,6 +1218,15 @@ unsafe fn set_text(hwnd: HWND, value: &str) {
 
 unsafe fn post(hwnd: HWND, event: usize, parameter: isize) {
     PostMessageW(hwnd, APP_EVENT, event, parameter);
+}
+
+// 窗口显示和任务栏按钮创建可能在同一轮发生，合并尚未处理的请求
+unsafe fn queue_main_taskbar_hide(hwnd: HWND) {
+    if !TASKBAR_HIDE_PENDING.replace(true)
+        && PostMessageW(hwnd, APP_EVENT, EVENT_HIDE_FROM_TASKBAR, 0) == 0
+    {
+        TASKBAR_HIDE_PENDING.set(false);
+    }
 }
 
 unsafe fn queue_layout(hwnd: HWND) {
@@ -1801,7 +1827,7 @@ struct App {
     fonts: Vec<HFONT>,
     dpi: u32,
     layout_size: Option<(i32, i32, u32)>,
-    windows: Vec<WindowInfo>,
+    windows: Option<Vec<WindowInfo>>,
     window_query: String,
     combo_edit: HWND,
     combo_list: HWND,
@@ -1852,7 +1878,7 @@ struct App {
     self_transparency: u8,
     startup_warning: Option<String>,
     tray: Option<TrayIcon>,
-    taskbar_created: u32,
+    taskbar_hide_failed: bool,
     pending_menu: Option<PopupRequest>,
     exiting: bool,
     last_taskbar_error: Option<String>,
@@ -1871,7 +1897,7 @@ impl App {
             fonts: Vec::new(),
             dpi: 0,
             layout_size: None,
-            windows: Vec::new(),
+            windows: None,
             window_query: String::new(),
             combo_edit: null_mut(),
             combo_list: null_mut(),
@@ -1922,7 +1948,7 @@ impl App {
             self_transparency: 0,
             startup_warning,
             tray: None,
-            taskbar_created: 0,
+            taskbar_hide_failed: false,
             pending_menu: None,
             exiting: false,
             last_taskbar_error: None,
@@ -2457,16 +2483,7 @@ impl App {
             MAX_SELF_TRANSPARENCY as isize,
         );
         SendMessageW(self.control(ID_SELF_SLIDER), TBM_SETPAGESIZE, 0, 5);
-        SendMessageW(
-            self.control(ID_CLOSE_TO_TRAY),
-            BM_SETCHECK,
-            if self.settings.close_to_tray {
-                BST_CHECKED
-            } else {
-                BST_UNCHECKED
-            } as usize,
-            0,
-        );
+        self.sync_tray_options();
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
@@ -2505,7 +2522,12 @@ impl App {
         self.set_self_transparency(self.settings.self_transparency, false);
         self.update_enabled();
         self.tray = Some(TrayIcon::new(hwnd));
-        self.taskbar_created = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
+        TASKBAR_CREATED.set(RegisterWindowMessageW(windows_sys::core::w!(
+            "TaskbarCreated"
+        )));
+        TASKBAR_BUTTON_CREATED.set(RegisterWindowMessageW(windows_sys::core::w!(
+            "TaskbarButtonCreated"
+        )));
         if let Err(error) = self.ensure_tray() {
             self.report_error(&format!(
                 "{error}\n{}",
@@ -2524,8 +2546,6 @@ impl App {
                 )
             ));
         }
-        self.window_events = Some(WindowEvents::new(hwnd, TARGET_ACTIVITY_MESSAGE)?);
-        self.sync_window_event_targets();
         Ok(())
     }
 
@@ -2932,7 +2952,7 @@ impl App {
         }
         let autostart_width = self.autostart_width.unwrap_or(max_width).min(max_width);
         for (index, id) in GENERAL_OPTIONS.into_iter().enumerate() {
-            let top = general.top + 55 + index as i32 * 28;
+            let top = general.top + 55 + index as i32 * OPTION_PITCH;
             positions.push((id, 12, top, inner_width, row_height));
             if id == ID_AUTOSTART {
                 positions.push((ID_AUTOSTART_INFO, 12, top, row_height, row_height));
@@ -2970,6 +2990,12 @@ impl App {
                 debug_assert!(settings_body_control(id));
                 match id {
                     ID_HOTKEY_ENABLED => bounds[0] = settings_action_right - bounds[2],
+                    ID_HIDE_FROM_TASKBAR => {
+                        // 子选项与「关闭至托盘」文字起点按实际像素对齐
+                        let indent = ui_theme::checkbox_text_offset(dpi);
+                        bounds[0] += indent;
+                        bounds[2] -= indent;
+                    }
                     ID_AUTOSTART => bounds[2] = autostart_width,
                     ID_AUTOSTART_INFO => bounds[0] += autostart_width + info_gap,
                     _ => {}
@@ -3363,12 +3389,7 @@ impl App {
         self.settings_from_mini = false;
         set_button_selected(self.control(ID_SETTINGS), false);
         if !previous_mini && mini {
-            // 迷你模式不使用搜索框，释放候选标题和原生下拉列表
-            self.windows = Vec::new();
-            WINDOW_OPTIONS.set(Vec::new());
-            set_combo_updating(true);
-            SendMessageW(self.control(ID_WINDOWS), CB_RESETCONTENT, 0, 0);
-            set_combo_updating(false);
+            self.discard_window_options();
         }
         self.update_page_visibility();
         self.layout();
@@ -3513,7 +3534,9 @@ impl App {
         }
         self.mini_detail = None;
         self.layout_size = None;
-        self.sync_mini_list();
+        if self.mini_list.as_ref().is_some_and(|list| list.dirty()) {
+            self.sync_mini_list();
+        }
         if let Some(list) = &self.mini_list {
             list.select(self.selected.as_ref());
         }
@@ -3681,6 +3704,9 @@ impl App {
             self.sync_autostart(None);
         } else {
             self.refresh_managed_windows();
+            if self.windows.is_none() {
+                self.refresh_window_options();
+            }
         }
         self.layout();
         set_button_selected(self.control(ID_SETTINGS), settings);
@@ -3855,14 +3881,24 @@ impl App {
         set_language(language);
         self.apply_language_text();
         self.sync_autostart(None);
-        for index in 0..self.changed_windows.len() {
-            let title = self.display_name(index);
-            set_list_cell(self.control(ID_CHANGED_LIST), index, 0, &title);
+        // 只有无标题窗口的占位文字会随语言变化
+        if !self.settings.privacy_mode {
+            let list = self.control(ID_CHANGED_LIST);
+            for (index, row) in self.changed_windows.iter().enumerate() {
+                if row.window.title.trim().is_empty()
+                    && !set_list_cell(list, index, 0, &display_title(&row.window))
+                {
+                    self.changed_list_dirty = true;
+                    break;
+                }
+            }
+        }
+        if self.changed_list_dirty {
+            self.refresh_changed_list(false);
         }
         if let Some(window) = &self.selected {
             set_text(self.control(ID_TARGET), &display_title(window));
         }
-        self.rebuild_window_options(false);
         self.layout_size = None;
         self.layout();
     }
@@ -3883,7 +3919,7 @@ impl App {
     }
 
     unsafe fn ensure_tray(&mut self) -> Result<(), String> {
-        if self.taskbar_created == 0 {
+        if TASKBAR_CREATED.get() == 0 {
             return Err(tr(
                 "无法注册托盘恢复消息，请重新打开 Trans",
                 "Cannot register the tray recovery message; reopen Trans",
@@ -3898,6 +3934,32 @@ impl App {
             icon.add()?;
         }
         Ok(())
+    }
+
+    unsafe fn rebuild_tray(&mut self) {
+        let Some(tray) = &mut self.tray else {
+            return;
+        };
+        if let Err(error) = tray.add() {
+            if self.settings.hide_from_taskbar && IsWindowVisible(self.hwnd) != 0 {
+                // 重建托盘失败时优先恢复任务栏入口，保留用户下次启动的选择
+                if let Err(restore) =
+                    TaskbarList::new().and_then(|bar| bar.set_hidden(self.hwnd, false))
+                {
+                    self.report_error(&restore);
+                }
+            }
+            self.show_window(self.settings_page);
+            self.report_error(&format!(
+                "{error}\n{}",
+                tr(
+                    "已重新显示主窗口，可稍后关闭到托盘",
+                    "The main window is visible again; you can close it to the tray later"
+                )
+            ));
+        } else if self.settings.hide_from_taskbar {
+            queue_main_taskbar_hide(self.hwnd);
+        }
     }
 
     fn saved_window_geometry(&self, mini: bool, horizontal: bool) -> Option<WindowGeometry> {
@@ -3949,19 +4011,16 @@ impl App {
         Ok(())
     }
 
-    unsafe fn display_name(&mut self, index: usize) -> String {
+    unsafe fn display_name(&mut self, index: usize) -> Rc<str> {
         let row = &self.changed_windows[index];
         if !self.settings.privacy_mode {
-            return display_title(&row.window).into_owned();
+            return display_title(&row.window);
         }
         let name = (|| {
             if self.privacy_names.is_none() {
                 self.privacy_names = Some(PrivacyNames::new()?);
             }
-            self.privacy_names
-                .as_mut()
-                .unwrap()
-                .title(&row.window, row.token)
+            self.privacy_names.as_mut().unwrap().title(&row.window)
         })();
         match name {
             Ok(name) => name,
@@ -4068,8 +4127,14 @@ impl App {
             );
             return;
         }
+        if id == ID_PRIVACY && !self.mini_mode {
+            // 隐私选项改变后，隐藏列表及详情页不再保留上一种显示名称
+            if let Some(list) = &mut self.mini_list {
+                list.clear();
+            }
+            set_text(self.control(ID_MINI_TITLE), "");
+        }
         self.refresh_changed_list(true);
-        self.refresh();
     }
 
     unsafe fn set_default_container(&mut self) {
@@ -4200,16 +4265,15 @@ impl App {
         let percent = percent.min(MAX_SELF_TRANSPARENCY);
         if percent != self.self_transparency {
             match apply_self_transparency(self.hwnd, percent, self.self_transparency) {
-                Ok(()) => self.self_transparency = percent,
+                Ok(()) => {
+                    self.self_transparency = percent;
+                    SetWindowTextW(self.control(ID_SELF_LABEL), percent_text(percent).as_ptr());
+                }
                 Err(error) => self.report_error(&error),
             }
         }
         let slider = self.control(ID_SELF_SLIDER);
         sync_slider_position(slider, self.self_transparency);
-        SetWindowTextW(
-            self.control(ID_SELF_LABEL),
-            percent_text(self.self_transparency).as_ptr(),
-        );
         if save && self.settings.self_transparency != self.self_transparency {
             if let Err(error) = self.save_current_settings() {
                 self.report_error(&format!(
@@ -4220,35 +4284,66 @@ impl App {
         }
     }
 
-    unsafe fn set_close_to_tray(&mut self) {
-        let checked =
-            SendMessageW(self.control(ID_CLOSE_TO_TRAY), BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
+    unsafe fn sync_tray_options(&self) {
+        self.set_checked(ID_CLOSE_TO_TRAY, self.settings.close_to_tray);
+        self.set_checked(ID_HIDE_FROM_TASKBAR, self.settings.hide_from_taskbar);
+        EnableWindow(
+            self.control(ID_HIDE_FROM_TASKBAR),
+            self.settings.close_to_tray as i32,
+        );
+    }
+
+    unsafe fn save_tray_options(&mut self) -> Result<(), String> {
         let mut settings = self.settings.clone();
-        settings.close_to_tray = checked;
+        settings.close_to_tray = self.checked(ID_CLOSE_TO_TRAY);
+        settings.hide_from_taskbar = settings.close_to_tray && self.checked(ID_HIDE_FROM_TASKBAR);
         settings.self_transparency = self.self_transparency;
-        match settings.save() {
-            Ok(()) => {
-                self.settings = settings;
+
+        // 托盘入口已就绪才能隐藏主窗口的任务栏按钮，其他受管窗口不参与
+        if settings.hide_from_taskbar {
+            self.ensure_tray()?;
+        }
+        let changed = settings.hide_from_taskbar != self.settings.hide_from_taskbar;
+        let taskbar = if changed
+            && IsWindowVisible(self.hwnd) != 0
+            && self.tray.as_ref().is_some_and(TrayIcon::is_added)
+        {
+            let taskbar = TaskbarList::new()?;
+            taskbar.set_hidden(self.hwnd, settings.hide_from_taskbar)?;
+            Some(taskbar)
+        } else {
+            None
+        };
+        if let Err(error) = settings.save() {
+            if let Some(taskbar) = taskbar {
+                if let Err(rollback) =
+                    taskbar.set_hidden(self.hwnd, self.settings.hide_from_taskbar)
+                {
+                    return Err(format!("{error}\n{rollback}"));
+                }
             }
-            Err(error) => {
-                SendMessageW(
-                    self.control(ID_CLOSE_TO_TRAY),
-                    BM_SETCHECK,
-                    if self.settings.close_to_tray {
-                        BST_CHECKED
-                    } else {
-                        BST_UNCHECKED
-                    } as usize,
-                    0,
-                );
-                self.report_error(&format!(
-                    "{error}\n{}",
-                    tr(
-                        "关闭方式未更改，请稍后重试",
-                        "The close behavior was not changed; try again later"
-                    )
-                ));
+            return Err(error);
+        }
+        self.settings = settings;
+        self.taskbar_hide_failed = false;
+        Ok(())
+    }
+
+    unsafe fn reapply_main_taskbar(&mut self) {
+        if !self.settings.hide_from_taskbar
+            || !self.tray.as_ref().is_some_and(TrayIcon::is_added)
+            || IsWindowVisible(self.hwnd) == 0
+        {
+            return;
+        }
+        // 只在窗口重新显示或 Explorer 重建按钮时处理，不轮询任务栏
+        match TaskbarList::new().and_then(|bar| bar.set_hidden(self.hwnd, true)) {
+            Ok(()) => self.taskbar_hide_failed = false,
+            Err(error) if !self.taskbar_hide_failed => {
+                self.taskbar_hide_failed = true;
+                self.report_error(&error);
             }
+            Err(_) => {}
         }
     }
 
@@ -4341,6 +4436,7 @@ impl App {
                         tooltip.set_active(false);
                     }
                     ShowWindow(self.hwnd, SW_HIDE);
+                    self.discard_window_options();
                 }
                 Err(error) => {
                     self.show_window(self.settings_page);
@@ -4537,7 +4633,7 @@ impl App {
             {
                 let selected = self.selected.clone();
                 let enabled = command == MENU_ENABLE_CONTAINER;
-                if let Err(error) = self.controller.set_container_mode(&window, enabled) {
+                if let Err(error) = self.set_container_mode(&window, enabled) {
                     self.report_error(&error);
                 }
                 self.refresh_changed_list(false);
@@ -4642,10 +4738,39 @@ impl App {
         }
     }
 
-    unsafe fn sync_window_event_targets(&mut self) {
-        if let Some(events) = &mut self.window_events {
-            events.set_targets(self.controller.event_targets());
+    unsafe fn ensure_window_events(&mut self) -> Result<(), String> {
+        if self.window_events.is_none() {
+            self.window_events = Some(WindowEvents::new(self.hwnd, TARGET_ACTIVITY_MESSAGE)?);
         }
+        Ok(())
+    }
+
+    unsafe fn set_container_mode(
+        &mut self,
+        window: &WindowInfo,
+        enabled: bool,
+    ) -> Result<(), String> {
+        if enabled {
+            self.ensure_window_events()?;
+            self.window_events
+                .as_mut()
+                .unwrap()
+                .watch_container_locations()?;
+        }
+        self.controller.set_container_mode(window, enabled)
+    }
+
+    unsafe fn sync_window_event_targets(&mut self) {
+        let Some(events) = &mut self.window_events else {
+            return;
+        };
+        // 以控制器的登记记录为准，容器恢复未完成时仍需监听
+        if self.controller.is_empty() {
+            self.window_events = None;
+            KillTimer(self.hwnd, TIMER_TARGET_ACTIVITY);
+            return;
+        }
+        events.set_targets(self.controller.event_targets());
         self.arm_activity_timer();
     }
 
@@ -4674,7 +4799,7 @@ impl App {
         let updates = self
             .window_events
             .as_mut()
-            .map(WindowEvents::take_ready)
+            .map(|events| events.take_ready(self.picking))
             .unwrap_or_default();
         for (hwnd, token) in updates.ready {
             for error in self.controller.maintain_transparency(hwnd, token) {
@@ -4682,14 +4807,13 @@ impl App {
             }
         }
         if !updates.taskbar.is_empty() {
-            let mut taskbar_failures = Vec::new();
-            for (hwnd, token) in updates.taskbar {
-                taskbar_failures.extend(self.controller.maintain_taskbar_hidden(hwnd, token));
-            }
+            let taskbar_failures = self
+                .controller
+                .maintain_taskbar_hidden(updates.taskbar, true);
             self.report_taskbar_failures(taskbar_failures);
         }
         if updates.refresh_list {
-            self.refresh_managed_windows_with_sync(updates.has_window_events);
+            self.refresh_managed_windows_with_sync(updates.sync_containers);
         } else {
             // 中间补检只重新安排下一次检查，不遍历全部窗口或重绘列表
             self.arm_activity_timer();
@@ -4717,38 +4841,16 @@ impl App {
     }
 
     unsafe fn sync_changed_selection(&self) {
-        let list = self.control(ID_CHANGED_LIST);
-        let clear = LVITEMW {
-            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-            ..zeroed()
-        };
-        SendMessageW(
-            list,
-            LVM_SETITEMSTATE,
-            usize::MAX,
-            &clear as *const LVITEMW as isize,
-        );
         let target = self
             .pending_changed_selection
             .as_ref()
             .or(self.selected.as_ref());
-        if let Some(index) = target.and_then(|target| {
+        let index = target.and_then(|target| {
             self.changed_windows
                 .iter()
                 .position(|row| same_window(&row.window, target))
-        }) {
-            let selected = LVITEMW {
-                stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                state: LVIS_SELECTED | LVIS_FOCUSED,
-                ..zeroed()
-            };
-            SendMessageW(
-                list,
-                LVM_SETITEMSTATE,
-                index,
-                &selected as *const LVITEMW as isize,
-            );
-        }
+        });
+        crate::list_layout::select_row(self.control(ID_CHANGED_LIST), index);
     }
 
     unsafe fn refresh_changed_list(&mut self, force: bool) {
@@ -4822,7 +4924,6 @@ impl App {
             }));
         }
         if !force && !self.changed_list_dirty && same_order {
-            let mut names_changed = false;
             for (index, old) in previous.iter().enumerate() {
                 let percent = self.changed_windows[index].transparency;
                 if old.transparency != percent {
@@ -4841,25 +4942,50 @@ impl App {
                     }
                 }
                 if old.window.title != self.changed_windows[index].window.title {
-                    names_changed = true;
                     let title = self.display_name(index);
                     if !set_list_cell(self.control(ID_CHANGED_LIST), index, 0, &title) {
                         self.changed_list_dirty = true;
                         break;
                     }
+                    if let Some(selected) = self
+                        .selected
+                        .as_mut()
+                        .filter(|w| same_window(w, &old.window))
+                    {
+                        selected
+                            .title
+                            .clone_from(&self.changed_windows[index].window.title);
+                        let caption = display_title(selected);
+                        set_text(self.control(ID_TARGET), &caption);
+                    }
+                    if self.mini_mode {
+                        if self.mini_detail_index() == Some(index) {
+                            set_text(self.control(ID_MINI_TITLE), &title);
+                        }
+                        if let Some(list) = &mut self.mini_list {
+                            list.update_title(index, &self.changed_windows[index], title);
+                        }
+                    }
                 }
             }
-            if !self.changed_list_dirty && !names_changed && !badges_changed {
+            if !self.changed_list_dirty {
+                if badges_changed {
+                    InvalidateRect(self.control(ID_CHANGED_LIST), null(), 0);
+                    if self.mini_mode {
+                        InvalidateRect(self.control(ID_MINI_LIST), null(), 0);
+                    }
+                }
                 if self.mini_mode && self.mini_list.as_ref().is_some_and(|list| list.dirty()) {
                     self.sync_mini_list();
                 }
                 return;
             }
         }
-        if force || self.changed_list_dirty || !same_order {
-            self.rebuild_changed_list(&previous);
-        } else if badges_changed {
-            InvalidateRect(self.control(ID_CHANGED_LIST), null(), 1);
+        self.rebuild_changed_list(&previous);
+        if !self.mini_mode && self.changed_windows.is_empty() {
+            if let Some(list) = &mut self.mini_list {
+                list.clear();
+            }
         }
         drop(previous);
         let target = self.control(ID_TARGET);
@@ -4892,6 +5018,40 @@ impl App {
         if !same_order {
             self.rebuild_window_options(false);
         }
+    }
+
+    unsafe fn populate_changed_list(&mut self, list: HWND) -> bool {
+        if SendMessageW(list, LVM_DELETEALLITEMS, 0, 0) == 0 {
+            return false;
+        }
+        if let Some(icons) = &mut self.icons {
+            icons.sync(
+                self.changed_windows
+                    .iter()
+                    .map(|row| (&row.window, row.token)),
+            );
+        }
+        let mut text = Vec::new();
+        for index in 0..self.changed_windows.len() {
+            let title = self.display_name(index);
+            let row = &self.changed_windows[index];
+            let image = self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
+                icons.icon_index(&row.window, row.token)
+            });
+            if !crate::list_layout::insert_row(
+                list,
+                index,
+                row.window.hwnd,
+                image,
+                &title,
+                &mut text,
+            ) || !crate::list_layout::set_list_pid(list, index, row.window.process_id)
+                || !set_list_percent(list, index, row.transparency)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     unsafe fn rebuild_changed_list(&mut self, previous: &[ChangedWindowInfo]) {
@@ -4929,50 +5089,20 @@ impl App {
                 Err(error) => self.report_error(&error),
             }
         }
-        self.changed_list_dirty = false;
         // 只暂停可见列表，WM_SETREDRAW(TRUE) 会使隐藏的设置页列表重新可见
         let suspend_redraw = GetWindowLongPtrW(list, GWL_STYLE) as u32 & WS_VISIBLE != 0;
         if suspend_redraw {
             SendMessageW(list, WM_SETREDRAW, 0, 0);
         }
-        SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-        if let Some(icons) = &mut self.icons {
-            icons.sync(
-                self.changed_windows
-                    .iter()
-                    .map(|row| (&row.window, row.token)),
-            );
-        }
-        for index in 0..self.changed_windows.len() {
-            let mut text = wide(&self.display_name(index));
-            let row = &self.changed_windows[index];
-            let item = LVITEMW {
-                mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | LVIF_INDENT,
-                iItem: index as i32,
-                pszText: text.as_mut_ptr(),
-                lParam: row.window.hwnd as isize,
-                iImage: self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
-                    icons.icon_index(&row.window, row.token)
-                }),
-                iIndent: 0,
-                ..zeroed()
-            };
-            let inserted = SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const LVITEMW as isize);
-            if inserted != index as isize
-                || !set_list_cell(list, index, 2, &row.window.process_id.to_string())
-                || !set_list_percent(list, index, row.transparency)
-            {
-                // 整行写入成功后才允许按行操作，失败时清空显示并提示重试
-                self.changed_list_dirty = true;
-                SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-                self.report_error(tr(
-                    "无法更新窗口列表，请点击刷新重试",
-                    "Cannot update the window list; click Refresh to try again",
-                ));
-                break;
-            }
-        }
-        if !self.changed_list_dirty {
+        self.changed_list_dirty = !self.populate_changed_list(list);
+        if self.changed_list_dirty {
+            // 清除旧行和写入整行均成功后才允许按行操作
+            SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
+            self.report_error(tr(
+                "无法更新窗口列表，请点击刷新重试",
+                "Cannot update the window list; click Refresh to try again",
+            ));
+        } else {
             self.sync_changed_selection();
             if !self.changed_windows.is_empty() {
                 let target_top = top_window
@@ -5030,9 +5160,21 @@ impl App {
         self.sync_changed_selection();
     }
 
+    // 托盘和迷你模式均不使用搜索框，释放候选标题与原生下拉列表
+    unsafe fn discard_window_options(&mut self) {
+        invalidate_window_search();
+        WINDOW_CHOICE.set(None);
+        if self.windows.take().is_some() {
+            WINDOW_OPTIONS.set(Vec::new());
+            set_combo_updating(true);
+            SendMessageW(self.control(ID_WINDOWS), CB_RESETCONTENT, 0, 0);
+            set_combo_updating(false);
+        }
+    }
+
     unsafe fn refresh_window_options(&mut self) {
         if !self.mini_mode {
-            self.windows = window_control::enumerate_windows();
+            self.windows = Some(window_control::enumerate_windows());
             self.rebuild_window_options(false);
         }
     }
@@ -5041,8 +5183,11 @@ impl App {
         if self.mini_mode || search_composing() {
             return;
         }
+        let Some(windows) = &self.windows else {
+            return;
+        };
         let candidates = filter_windows(
-            &self.windows,
+            windows,
             &self.changed_windows,
             &self.window_query,
             GetCurrentProcessId(),
@@ -5113,12 +5258,22 @@ impl App {
         self.pending_changed_activation = None;
         self.pending_mini_activation = None;
         WINDOW_CHOICE.set(None);
+        let combo = self.control(ID_WINDOWS);
+        let clear_query = !self.window_query.is_empty()
+            || GetWindowTextLengthW(combo) > 0
+            || SendMessageW(combo, CB_GETCURSEL, 0, 0) >= 0;
         self.window_query.clear();
         set_combo_updating(true);
-        SendMessageW(self.control(ID_WINDOWS), CB_SHOWDROPDOWN, 0, 0);
+        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
         set_combo_updating(false);
-        self.select(None, false);
-        self.rebuild_window_options(false);
+        if self.selected.is_some() {
+            self.select(None, false);
+        } else {
+            self.sync_changed_selection();
+        }
+        if clear_query {
+            self.rebuild_window_options(false);
+        }
     }
 
     unsafe fn select(&mut self, selected: Option<WindowInfo>, track: bool) {
@@ -5134,15 +5289,15 @@ impl App {
             set_text(self.control(ID_TARGET), &title);
             let newly_added = track && !self.controller.is_changed(&window);
             let mut watched = if track {
-                self.controller
-                    .watch_selection(&window)
+                self.ensure_window_events()
+                    .and_then(|_| self.controller.watch_selection(&window))
                     .and_then(|_| self.controller.track(&window))
             } else {
                 self.controller.validate_selection(&window)
             };
             if watched.is_ok() && newly_added && self.settings.default_container {
                 // 仅首次登记时尝试，失败和手动取消后重新选中都不会自动重试
-                let enabled = self.controller.set_container_mode(&window, true);
+                let enabled = self.set_container_mode(&window, true);
                 if let Err(error) = enabled {
                     self.report_error(&format!(
                         "{}\n{error}",
@@ -5174,33 +5329,47 @@ impl App {
             set_text(self.control(ID_TARGET), tr("未选择窗口", "No selection"));
             self.show_percent(0);
         }
-        self.refresh_changed_list(false);
+        // 清空选择不改变受管窗口，恢复和手动刷新由调用方统一获取列表
+        if track {
+            self.refresh_changed_list(false);
+        }
         self.sync_changed_selection();
         self.update_enabled();
         self.update_mini_view();
     }
 
     unsafe fn show_percent(&mut self, percent: u8) {
-        self.last_percent = percent;
         for (id, position) in [(ID_SLIDER, percent), (ID_MINI_SLIDER, 100 - percent)] {
             sync_slider_position(self.control(id), position);
         }
+        if self.last_percent == percent {
+            return;
+        }
+        let previous = std::mem::replace(&mut self.last_percent, percent);
         SetWindowTextW(self.control(ID_VALUE), percent_text(percent).as_ptr());
         for (index, preset) in self.settings.preset_levels.iter().enumerate() {
-            set_button_selected(
-                self.control(ID_PRESET + index as i32),
-                self.selected_valid && percent == *preset,
-            );
+            if *preset == previous || *preset == percent {
+                set_button_selected(
+                    self.control(ID_PRESET + index as i32),
+                    self.selected_valid && percent == *preset,
+                );
+            }
         }
     }
 
     unsafe fn apply_percent(&mut self, percent: u8, tracking: bool) {
-        let Some(window) = self.selected.as_ref() else {
-            return;
-        };
         if self.picking || !self.selected_valid {
             return;
         }
+        // 恢复最后一个窗口后仍可直接拖动，重新登记前先恢复监听
+        if let Err(error) = self.ensure_window_events() {
+            self.show_percent(self.last_percent);
+            self.report_error(&error);
+            return;
+        }
+        let Some(window) = self.selected.as_ref() else {
+            return;
+        };
         match self.controller.apply(window, percent) {
             Ok((token, was_maintained)) => {
                 // 拖动中只写已登记的同一行，首次启用维护和结束拖动时核对全部窗口
@@ -5278,6 +5447,9 @@ impl App {
     }
 
     unsafe fn event(&mut self, event: usize, parameter: isize) {
+        if event == EVENT_HIDE_FROM_TASKBAR {
+            TASKBAR_HIDE_PENDING.set(false);
+        }
         if self.exiting {
             return;
         }
@@ -5359,7 +5531,7 @@ impl App {
                         self.window_query = query;
                     }
                     if request.refresh {
-                        self.windows = window_control::enumerate_windows();
+                        self.windows = Some(window_control::enumerate_windows());
                     }
                     self.rebuild_window_options(request.open);
                 }
@@ -5414,13 +5586,9 @@ impl App {
                 }
             }
             EVENT_SHOW_MAIN => self.show_window(false),
+            EVENT_HIDE_FROM_TASKBAR => self.reapply_main_taskbar(),
             EVENT_TRAY_READD => {
-                if let Some(tray) = &mut self.tray {
-                    if let Err(error) = tray.add() {
-                        self.show_window(self.settings_page);
-                        self.report_error(&format!("{error}\n{}", tr("已重新显示主窗口，可稍后关闭到托盘", "The main window is visible again; you can close it to the tray later")));
-                    }
-                }
+                self.rebuild_tray();
                 self.maintain_taskbar_state();
             }
             EVENT_WINDOW_REFRESH => self.refresh_managed_windows(),
@@ -5443,7 +5611,6 @@ impl App {
                         .map(|row| row.window.clone());
                     if let Some(selected) = selected {
                         self.select(Some(selected), true);
-                        self.refresh_window_options();
                     }
                 }
             }
@@ -5649,7 +5816,17 @@ impl App {
                         self.sync_autostart(Some(self.checked(ID_AUTOSTART)));
                         self.layout();
                     }
-                    ID_CLOSE_TO_TRAY => self.set_close_to_tray(),
+                    ID_CLOSE_TO_TRAY | ID_HIDE_FROM_TASKBAR
+                        if self.settings_page
+                            && (parameter as u32 >> 16) == BN_CLICKED
+                            && IsWindowEnabled(self.control(id as i32)) != 0 =>
+                    {
+                        let result = self.save_tray_options();
+                        self.sync_tray_options();
+                        if let Err(error) = result {
+                            self.report_error(&error);
+                        }
+                    }
                     ID_DEFAULT_CONTAINER => self.set_default_container(),
                     ID_SHOW_ICONS | ID_PRIVACY | ID_SHOW_WINDOW_NAME => {
                         self.set_display_option(id as i32)
@@ -6079,6 +6256,17 @@ unsafe extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // 只投递通知，在退出 Explorer 的同步调用后再操作任务栏
+    if message >= 0xc000 {
+        if message == TASKBAR_CREATED.get() {
+            post(hwnd, EVENT_TRAY_READD, 0);
+            return 0;
+        }
+        if message == TASKBAR_BUTTON_CREATED.get() {
+            queue_main_taskbar_hide(hwnd);
+            return 0;
+        }
+    }
     // 活动通知直接进入已有事件处理路径，减少一次排队并保留重入保护
     let (message, wparam, lparam) = match message {
         WM_HOTKEY if wparam == HOTKEY_RESTORE as usize => {
@@ -6113,7 +6301,7 @@ unsafe extern "system" fn window_proc(
     };
     if message == APP_EVENT && !state.is_null() && (*state).try_borrow_mut().is_err() {
         // COM 可能嵌套调度消息，状态释放后再投递，避免丢事件或立即重投形成忙循环
-        DEFERRED_EVENTS.with(|events| events.borrow_mut().push_back((hwnd, wparam, lparam)));
+        DEFERRED_EVENTS.with_borrow_mut(|events| events.push((hwnd, wparam, lparam)));
         return 0;
     }
     // 提前恢复交互状态，避免标题栏或选窗逻辑消费取消消息后遗漏收尾
@@ -6505,6 +6693,10 @@ unsafe extern "system" fn window_proc(
             let result = MAIN_REDRAW
                 .with(|redraw| redraw.defer(|| DefWindowProcW(hwnd, message, wparam, lparam)));
             if !state.is_null() && GetWindowLongPtrW(hwnd, GWLP_USERDATA) == state as isize {
+                // 首次显示、托盘还原和第二次启动唤起主窗口都经过这里
+                if flags & SWP_SHOWWINDOW != 0 {
+                    queue_main_taskbar_hide(hwnd);
+                }
                 if let Ok(mut app) = (*state).try_borrow_mut() {
                     if flags & SWP_NOMOVE == 0 || flags & SWP_HIDEWINDOW != 0 {
                         app.hide_path_tooltip();
@@ -6741,10 +6933,6 @@ unsafe extern "system" fn window_proc(
                     }
                     return 0;
                 }
-                message if app.taskbar_created != 0 && message == app.taskbar_created => {
-                    post(hwnd, EVENT_TRAY_READD, 0);
-                    return 0;
-                }
                 WM_ENDSESSION if wparam != 0 => {
                     let _ = app.save_current_settings();
                     app.window_events = None;
@@ -6853,7 +7041,7 @@ mod resize_tests {
     }
 
     #[test]
-    fn failed_subitem_write_clears_the_list_and_allows_a_retry() {
+    fn failed_list_updates_block_row_actions_and_allow_a_retry() {
         unsafe extern "system" fn reject_cell(
             hwnd: HWND,
             message: u32,
@@ -6862,6 +7050,9 @@ mod resize_tests {
             _: usize,
             column: usize,
         ) -> LRESULT {
+            if message == LVM_DELETEALLITEMS && column == 0 {
+                return 0;
+            }
             if message == LVM_SETITEMTEXTW
                 && lp != 0
                 && (*(lp as *const LVITEMW)).iSubItem == column as i32
@@ -6909,16 +7100,32 @@ mod resize_tests {
                 container_mode: false,
                 topmost: false,
             });
-            for failed in [1, 2] {
+            for failed in [1, 2, 0] {
                 assert_ne!(SetWindowSubclass(hwnd, Some(reject_cell), 1, failed), 0);
                 app.rebuild_changed_list(&[]);
-                assert_eq!(SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0), 0);
+                // 拒绝清空时保留之前的一行，不在残留数据上重复追加
+                assert_eq!(
+                    SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0),
+                    if failed == 0 { 1 } else { 0 }
+                );
                 assert!(app.changed_list_dirty && app.pending_error.take().is_some());
                 assert_ne!(RemoveWindowSubclass(hwnd, Some(reject_cell), 1), 0);
                 app.rebuild_changed_list(&[]);
                 assert_eq!(SendMessageW(hwnd, LVM_GETITEMCOUNT, 0, 0), 1);
                 assert!(!app.changed_list_dirty && app.pending_error.is_none());
             }
+            let mut text = [0u16; 11];
+            let mut item = LVITEMW {
+                iSubItem: 2,
+                pszText: text.as_mut_ptr(),
+                cchTextMax: text.len() as i32,
+                ..zeroed()
+            };
+            let length = SendMessageW(hwnd, LVM_GETITEMTEXTW, 0, &mut item as *mut _ as LPARAM);
+            assert_eq!(
+                String::from_utf16_lossy(&text[..length as usize]),
+                GetCurrentProcessId().to_string()
+            );
         }
     }
 

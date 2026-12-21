@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -31,7 +32,8 @@ static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
 #[derive(Clone, Debug)]
 pub struct WindowInfo {
     pub hwnd: HWND,
-    pub title: String,
+    // 控制器、选择和列表快照共用只读标题，改名时替换当前快照
+    pub title: Rc<str>,
     pub process_id: u32,
     pub thread_id: u32,
 }
@@ -44,6 +46,25 @@ impl WindowInfo {
 
 pub(crate) fn same_window(left: &WindowInfo, right: &WindowInfo) -> bool {
     left.identity() == right.identity()
+}
+
+// 标题未变时直接复用，保留无效 UTF-16 的替换字符语义
+pub(crate) fn changed_title(previous: &str, raw: &[u16]) -> Option<Rc<str>> {
+    if previous.encode_utf16().eq(raw.iter().copied()) {
+        return None;
+    }
+    let title = String::from_utf16_lossy(raw);
+    (title != previous).then(|| title.into())
+}
+
+#[test]
+fn title_changes_preserve_unicode_and_distinguish_empty_from_unchanged() {
+    let raw: Vec<_> = "文档 😀".encode_utf16().collect();
+    let title = changed_title("Old", &raw).unwrap();
+    assert_eq!(&*title, "文档 😀");
+    assert!(changed_title(&title, &raw).is_none());
+    assert_eq!(changed_title(&title, &[]).as_deref(), Some(""));
+    assert!(changed_title("\u{fffd}", &[0xd800]).is_none());
 }
 
 #[derive(Clone, Debug)]
@@ -63,14 +84,14 @@ impl ChangedWindowInfo {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct LayeredAttributes {
     color_key: u32,
     alpha: u8,
     flags: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Snapshot {
     layered: bool,
     attributes: Option<LayeredAttributes>,
@@ -365,6 +386,14 @@ impl WindowController {
         let requested = snapshot_with_transparency(before, transparency);
 
         self.require_selection(window)?;
+        // 同一刻度可能连续收到拖动和松开通知，仍以目标的实际分层属性为准
+        if tracked.desired_transparency == Some(transparency) && before == requested {
+            self.require_owned(tracked)?;
+            let current = self.changed.get_mut(&key).expect("已登记窗口");
+            current.last_transparency = transparency;
+            current.clear_maintenance_failures();
+            return Ok(previous);
+        }
         let tracked = tracked.clone();
         if let Err(error) = self.write_snapshot(&tracked, requested) {
             if !self.owns(&tracked) {
@@ -975,97 +1004,86 @@ impl WindowController {
     }
 
     pub fn reapply_taskbar_hidden(&mut self) -> Vec<String> {
-        let pending: Vec<_> = self
+        let mut pending: Vec<_> = self
             .changed
             .values()
             .filter(|tracked| tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled)
-            .cloned()
+            .map(|tracked| (tracked.window.hwnd, tracked.token))
             .collect();
-        self.maintain_taskbar_targets(pending, false)
+        pending.sort_unstable_by_key(|&(_, token)| token);
+        self.maintain_taskbar_hidden(pending, false)
     }
 
-    pub fn maintain_taskbar_hidden(&mut self, hwnd: HWND, token: usize) -> Vec<String> {
-        let Some(tracked) = self
-            .changed
-            .get(&(hwnd as usize))
-            .filter(|tracked| {
+    // 同一轮事件只创建一个任务栏接口，初始化及每次调用后均重新验证窗口身份
+    pub fn maintain_taskbar_hidden(
+        &mut self,
+        pending: Vec<(HWND, usize)>,
+        visible_only: bool,
+    ) -> Vec<String> {
+        let mut failures = Vec::new();
+        let mut taskbar = None;
+        for (hwnd, token) in pending {
+            let key = hwnd as usize;
+            let Some(tracked) = self.changed.get(&key).filter(|tracked| {
                 tracked.token == token
                     && tracked.taskbar_hidden
                     && tracked.taskbar_maintenance_enabled
-            })
-            .cloned()
-        else {
-            return Vec::new();
-        };
-        self.maintain_taskbar_targets(vec![tracked], true)
-    }
-
-    fn maintain_taskbar_targets(
-        &mut self,
-        mut pending: Vec<ChangedWindow>,
-        visible_only: bool,
-    ) -> Vec<String> {
-        pending.sort_by_key(|tracked| tracked.token);
-        let mut failures = Vec::new();
-        pending.retain(|tracked| {
-            if self
-                .container_restores
-                .contains(&(tracked.window.hwnd as usize))
-            {
-                return false;
-            }
+                    && !self.container_restores.contains(&key)
+            }) else {
+                continue;
+            };
             if !self.owns(tracked) {
-                self.forget_stale(tracked.window.hwnd as usize);
-                return false;
-            }
-            match self.taskbar_window(tracked) {
-                Ok(hwnd) => !visible_only || is_visible_restored(hwnd),
-                Err(error) => {
-                    failures.push(format!(
-                        "PID {} / HWND 0x{:X}：{error}",
-                        tracked.window.process_id, tracked.window.hwnd as usize
-                    ));
-                    false
-                }
-            }
-        });
-        if pending.is_empty() {
-            return failures;
-        }
-        let taskbar = match TaskbarList::new() {
-            Ok(taskbar) => taskbar,
-            Err(error) => {
-                failures.push(error);
-                return failures;
-            }
-        };
-        for tracked in pending {
-            if !self.owns(&tracked) {
-                self.forget_stale(tracked.window.hwnd as usize);
+                self.forget_stale(key);
                 continue;
             }
-            // COM 初始化可能重入消息处理，调用前重新核对宿主实例
-            let taskbar_window = match self.taskbar_window(&tracked) {
-                Ok(hwnd) => hwnd,
+            let report = |error: String| {
+                format!(
+                    "PID {} / HWND 0x{key:X}：{error}",
+                    tracked.window.process_id
+                )
+            };
+            let mut target = match self.taskbar_window(tracked) {
+                Ok(target) => target,
                 Err(error) => {
-                    failures.push(format!(
-                        "PID {} / HWND 0x{:X}：{error}",
-                        tracked.window.process_id, tracked.window.hwnd as usize
-                    ));
+                    failures.push(report(error));
                     continue;
                 }
             };
-            if visible_only && !is_visible_restored(taskbar_window) {
+            if visible_only && !is_visible_restored(target) {
                 continue;
             }
-            if let Err(error) = taskbar.set_hidden(taskbar_window, true) {
-                failures.push(format!(
-                    "PID {} / HWND 0x{:X}：{error}",
-                    tracked.window.process_id, tracked.window.hwnd as usize
-                ));
+            let bar = if let Some(bar) = &taskbar {
+                bar
+            } else {
+                let bar = match TaskbarList::new() {
+                    Ok(bar) => taskbar.insert(bar),
+                    Err(error) => {
+                        failures.push(error);
+                        break;
+                    }
+                };
+                if !self.owns(tracked) {
+                    self.forget_stale(key);
+                    continue;
+                }
+                // COM 初始化可能重入消息处理，重新取得当前宿主
+                target = match self.taskbar_window(tracked) {
+                    Ok(target) => target,
+                    Err(error) => {
+                        failures.push(report(error));
+                        continue;
+                    }
+                };
+                if visible_only && !is_visible_restored(target) {
+                    continue;
+                }
+                bar
+            };
+            if let Err(error) = bar.set_hidden(target, true) {
+                failures.push(report(error));
             }
-            if !self.owns(&tracked) {
-                self.forget_stale(tracked.window.hwnd as usize);
+            if !self.owns(tracked) {
+                self.forget_stale(key);
             }
         }
         failures
@@ -1095,18 +1113,18 @@ impl WindowController {
     }
 
     pub fn restore_all(&mut self) -> Vec<String> {
-        let pending: Vec<_> = self.changed.values().cloned().collect();
+        let pending: Vec<_> = self.changed.keys().copied().collect();
         let mut failures = Vec::new();
-        for tracked in pending {
-            if !self.owns(&tracked)
-                && !self
-                    .containers
-                    .contains_key(&(tracked.window.hwnd as usize))
-            {
+        for key in pending {
+            let Some(tracked) = self.changed.get(&key) else {
+                continue;
+            };
+            if !self.owns(tracked) && !self.containers.contains_key(&key) {
                 // 关闭窗口的属性会随窗口销毁，不能对复用该句柄的新窗口写入
-                self.forget_stale(tracked.window.hwnd as usize);
+                self.forget_stale(key);
                 continue;
             }
+            let tracked = tracked.clone();
             if let Err(error) = self.restore_tracked(&tracked, &[]) {
                 failures.push(format!(
                     "PID {} / HWND 0x{:X}：{error}",
@@ -1118,55 +1136,68 @@ impl WindowController {
     }
 
     pub fn changed_windows(&mut self) -> Vec<ChangedWindowInfo> {
-        let mut pending: Vec<_> = self
+        let mut windows: Vec<_> = self
             .changed
-            .iter()
-            .map(|(&key, tracked)| (tracked.token, key))
+            .values()
+            .map(|tracked| ChangedWindowInfo {
+                window: tracked.window.clone(),
+                token: tracked.token,
+                transparency: tracked.last_transparency,
+                taskbar_hidden: tracked.taskbar_hidden,
+                container_mode: false,
+                topmost: false,
+            })
             .collect();
-        // 令牌只在首次登记时分配，调整或切换窗口不改变列表顺序
-        pending.sort_unstable();
-        let mut windows = Vec::with_capacity(pending.len());
-        for (token, key) in pending {
+        // 直接在返回的列表上排序和清理，不再分配一份令牌与句柄数组
+        windows.sort_unstable_by_key(|row| row.token);
+        windows.retain_mut(|row| {
+            let key = row.window.hwnd as usize;
             let tracked = &self.changed[&key];
             let container = self.containers.get(&key);
-            if !self.owns(tracked) && container.is_none() {
+            row.container_mode = container.is_some();
+            if !self.owns(tracked) && !row.container_mode {
                 self.forget_stale(key);
-                continue;
+                return false;
             }
-            let window = WindowInfo {
-                title: current_title(&tracked.window)
-                    .unwrap_or_else(|| tracked.window.title.clone()),
-                ..tracked.window
-            };
+            let title = read_title_change(&row.window);
             let observed = if let Some(container) = container {
                 Ok(container.transparency())
             } else {
-                validate_target(&window)
-                    .and_then(|_| snapshot(window.hwnd))
+                validate_target(&row.window)
+                    .and_then(|_| snapshot(row.window.hwnd))
                     .map(snapshot_transparency)
             };
-            let topmost = self.observed_topmost(tracked).unwrap_or(false);
-            if !self.owns(tracked) && container.is_none() {
+            row.topmost = self.observed_topmost(tracked).unwrap_or(false);
+            if !self.owns(tracked) && !row.container_mode {
                 self.forget_stale(key);
-                continue;
+                return false;
             }
-            let current = self.changed.get_mut(&key).expect("已登记窗口");
-            if current.window.title != window.title {
-                current.window.title.clone_from(&window.title);
+            let percent = observed.unwrap_or(row.transparency);
+            if title.is_some() || percent != row.transparency {
+                let current = self.changed.get_mut(&key).expect("已登记窗口");
+                if let Some(title) = title {
+                    current.window.title = Rc::clone(&title);
+                    row.window.title = title;
+                }
+                current.last_transparency = percent;
+                row.transparency = percent;
             }
-            if let Ok(transparency) = observed {
-                current.last_transparency = transparency;
-            }
-            windows.push(ChangedWindowInfo {
-                window,
-                token,
-                transparency: current.last_transparency,
-                taskbar_hidden: current.taskbar_hidden,
-                container_mode: container.is_some(),
-                topmost,
-            });
+            true
+        });
+        // 最后一个目标移除后，释放批量管理窗口时增长的容量
+        if windows.is_empty() && self.changed.capacity() != 0 {
+            self.changed.shrink_to_fit();
+            self.containers.shrink_to_fit();
+            self.container_errors.shrink_to_fit();
+            self.container_restores.shrink_to_fit();
+            self.topmost_actions.shrink_to_fit();
+            windows.shrink_to_fit();
         }
         windows
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty()
     }
 
     pub fn has_changed_windows(&self) -> bool {
@@ -1514,7 +1545,7 @@ pub fn describe_window(hwnd: HWND) -> Option<WindowInfo> {
         }
         let window = WindowInfo {
             hwnd,
-            title,
+            title: title.into(),
             process_id,
             thread_id,
         };
@@ -1575,7 +1606,7 @@ fn is_visible_restored(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
-fn current_title(window: &WindowInfo) -> Option<String> {
+fn read_title_change(window: &WindowInfo) -> Option<Rc<str>> {
     if !identity_matches(window) || window.process_id == unsafe { GetCurrentProcessId() } {
         return None;
     }
@@ -1589,7 +1620,7 @@ fn current_title(window: &WindowInfo) -> Option<String> {
         if !identity_matches(window) {
             return None;
         }
-        Some(String::from_utf16_lossy(&title[..length as usize]))
+        changed_title(&window.title, &title[..length as usize])
     }
 }
 

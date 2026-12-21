@@ -21,6 +21,8 @@ pub const SCROLL_CHANGED: u32 = WM_APP + 4;
 const LAYOUT_NOTICE: u32 = WM_APP + 51;
 const CHILD_SUBCLASS: usize = 0x5452_5350;
 pub const HEADER_HEIGHT: i32 = 28;
+pub const GENERAL_ROWS: usize = 6;
+pub const OPTION_PITCH: i32 = 28;
 const HEADER_GAP: i32 = 6;
 const SECTION_GAP: i32 = 8;
 const SCROLL_LINE: i32 = 24;
@@ -46,7 +48,7 @@ impl Section {
 }
 
 const SECTIONS: [Section; 4] = {
-    let general = Section::new(0, 204);
+    let general = Section::new(0, 64 + GENERAL_ROWS as i32 * OPTION_PITCH);
     let shortcut = Section::new(general.bottom + SECTION_GAP, 56);
     let presets = Section::new(shortcut.bottom + SECTION_GAP, 74);
     let about = Section::new(presets.bottom + SECTION_GAP, 68);

@@ -459,14 +459,40 @@ try {
     $languageCombo = Get-Control 153
     Assert-Smoke ([TransSmokeNativeV1]::Class($languageCombo) -eq 'ComboBox' -and [TransSmokeNativeV1]::Send($languageCombo, 0x0146, 0, 0) -eq 2 -and [TransSmokeNativeV1]::ComboItemText($languageCombo, 0) -eq '中文' -and [TransSmokeNativeV1]::ComboItemText($languageCombo, 1) -eq 'English') 'language_dropdown_has_two_choices'
     $languageBounds = [TransSmokeNativeV1]::Bounds($languageCombo)
-    $trayBounds = [TransSmokeNativeV1]::Bounds((Get-Control 142))
+    $tray = Get-Control 142
+    $trayBounds = [TransSmokeNativeV1]::Bounds($tray)
+    $hideTaskbar = Get-Control 162
+    $hideBounds = [TransSmokeNativeV1]::Bounds($hideTaskbar)
+    $dpi = [TransSmokeNativeV1]::GetDpiForWindow($tray)
+    $indent = [Math]::Floor((13 * $dpi + 48) / 96) + [Math]::Floor((6 * $dpi + 48) / 96)
     $privacyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 144))
     $autostartBounds = [TransSmokeNativeV1]::Bounds($autostart)
     $iconsBounds = [TransSmokeNativeV1]::Bounds((Get-Control 143))
-    Assert-Smoke ($trayBounds.Bottom -le $privacyBounds.Top -and
+    Assert-Smoke ($trayBounds.Bottom -le $hideBounds.Top -and
+        $hideBounds.Left -eq $trayBounds.Left + $indent -and $hideBounds.Right -eq $trayBounds.Right -and
+        $hideBounds.Bottom -le $privacyBounds.Top -and
         $privacyBounds.Bottom -le $iconsBounds.Top -and
         $iconsBounds.Bottom -le $autostartBounds.Top -and
         $autostartBounds.Left -eq $trayBounds.Left) 'privacy_before_icons_and_autostart_last'
+    Assert-Smoke ((Get-Caption 162) -eq '隐藏任务栏' -and
+        [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) -and
+        [TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 0) 'legacy_profile_keeps_taskbar_button'
+    # 独立桌面未提供系统托盘时，只验证父子选项联动
+    if ([TransSmokeNativeV1]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero) {
+        Click-Control 162
+        Wait-Smoke { [IO.File]::ReadAllText($settingsPath) -match '(?m)^hide_from_taskbar=true\r?$' } 'hide Trans taskbar preference saved'
+        Assert-Smoke ([TransSmokeNativeV1]::IsWindowVisible($root) -and
+            [TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 1) 'hiding_taskbar_keeps_window_visible'
+    }
+    Click-Control 142
+    Wait-Smoke { -not [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) } 'taskbar option disabled'
+    $disabledTraySettings = [IO.File]::ReadAllText($settingsPath)
+    Assert-Smoke ([TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 0 -and
+        $disabledTraySettings -match '(?m)^close_to_tray=false\r?$' -and
+        $disabledTraySettings -match '(?m)^hide_from_taskbar=false\r?$') 'disabling_tray_clears_taskbar_preference'
+    Click-Control 142
+    Wait-Smoke { [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) } 'taskbar option enabled again'
+    Assert-Smoke ([TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 0) 'reenabling_tray_keeps_taskbar_button'
     $infoBounds = Assert-PathButton '复制当前程序路径' 'path_button_aligned_chinese'
     $expectedLanguageHeight = [int][Math]::Round(32 * [TransSmokeNativeV1]::GetDpiForWindow($languageCombo) / 96)
     Assert-Smoke ($languageBounds.Bottom -le $trayBounds.Top -and [Math]::Abs($languageBounds.Height - $expectedLanguageHeight) -le 1) 'language_dropdown_is_first_configuration_row' @{ languageTop = $languageBounds.Top; languageBottom = $languageBounds.Bottom; trayTop = $trayBounds.Top; actualHeight = $languageBounds.Height; expectedHeight = $expectedLanguageHeight }
@@ -480,6 +506,7 @@ try {
     Assert-Smoke ([TransSmokeNativeV1]::Send($languageCombo, 0x0147, 0, 0) -eq 1 -and [TransSmokeNativeV1]::Send($languageCombo, 0x0157, 0, 0) -eq 0) 'language_dropdown_keyboard_commits_english'
     Assert-Smoke ((Get-Caption 140) -eq 'Settings' -and (Get-Caption 151) -eq 'General' -and (Get-Caption 146) -eq 'Exit Trans') 'switch_english_immediately'
     Assert-Smoke ((Get-Caption 158) -eq 'Start with Windows') 'autostart_caption_english'
+    Assert-Smoke ((Get-Caption 162) -eq 'Hide from taskbar') 'hide_from_taskbar_caption_english'
     $englishInfo = Assert-PathButton 'Copy current executable path' 'path_button_aligned_english'
     Assert-Smoke ($englishInfo.Left -gt $infoBounds.Left) 'path_button_tracks_english_caption'
     Assert-Smoke (([IO.File]::ReadAllText($settingsPath)) -match '(?m)^language=en\r?$') 'english_language_saved'

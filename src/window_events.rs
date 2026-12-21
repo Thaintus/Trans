@@ -16,7 +16,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const CHECK_INTERVAL_MS: u64 = 16;
 const ACTIVITY_SETTLE_MS: u64 = 400;
 const MAX_BATCH_DURATION_MS: u64 = 1_000;
-const MONITORED_EVENTS: [u32; 8] = [
+const MONITORED_EVENTS: [u32; 7] = [
     EVENT_SYSTEM_FOREGROUND,
     EVENT_OBJECT_SHOW,
     EVENT_SYSTEM_MINIMIZEEND,
@@ -24,7 +24,6 @@ const MONITORED_EVENTS: [u32; 8] = [
     EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE,
     EVENT_SYSTEM_MINIMIZESTART,
-    EVENT_OBJECT_LOCATIONCHANGE,
 ];
 
 #[derive(Clone, Copy)]
@@ -32,6 +31,7 @@ struct Target {
     token: usize,
     maintain: bool,
     container: bool,
+    live: bool,
 }
 
 #[derive(Default)]
@@ -39,10 +39,12 @@ struct PendingEvents {
     request_maintenance: bool,
     request_taskbar: bool,
     cancel_prior_checks: bool,
+    full_sync: bool,
 }
 
 impl PendingEvents {
     fn record(&mut self, event: u32, maintain: bool) {
+        self.full_sync |= event != EVENT_OBJECT_LOCATIONCHANGE || !maintain;
         match event {
             EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART => {
                 // 取消标记保留到消费阶段，随后显示也必须先终止旧批次
@@ -89,6 +91,7 @@ impl PendingCheck {
 
 pub struct WindowEvents {
     hooks: Vec<HWINEVENTHOOK>,
+    location_hook: Option<HWINEVENTHOOK>,
     checks: HashMap<usize, PendingCheck>,
     _registration_thread: PhantomData<*mut ()>,
 }
@@ -96,26 +99,40 @@ pub struct WindowEvents {
 #[derive(Default)]
 pub struct WindowEventUpdates {
     pub refresh_list: bool,
-    pub has_window_events: bool,
+    pub sync_containers: bool,
     pub ready: Vec<(HWND, usize)>,
     pub taskbar: Vec<(HWND, usize)>,
 }
 
 impl WindowEventUpdates {
-    fn queue_ready(&mut self, hwnd: usize, token: usize) {
-        let target = (hwnd as HWND, token);
-        if !self.ready.contains(&target) {
-            self.ready.push(target);
-        }
-    }
-
     fn finish_batch(&mut self, hwnd: usize, check: &PendingCheck) {
-        self.queue_ready(hwnd, check.token);
         self.refresh_list = true;
         if check.request_taskbar {
             self.taskbar.push((hwnd as HWND, check.token));
         }
     }
+}
+
+fn install_hook(event: u32) -> Result<HWINEVENTHOOK, String> {
+    let hook = unsafe {
+        SetWinEventHook(
+            event,
+            event,
+            null_mut(),
+            Some(window_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        )
+    };
+    if hook.is_null() {
+        return Err(tr(
+            "无法注册窗口事件监听",
+            "Could not register window event monitoring",
+        )
+        .into());
+    }
+    Ok(hook)
 }
 
 impl WindowEvents {
@@ -151,53 +168,52 @@ impl WindowEvents {
 
         let mut monitor = Self {
             hooks: Vec::with_capacity(MONITORED_EVENTS.len()),
+            location_hook: None,
             checks: HashMap::new(),
             _registration_thread: PhantomData,
         };
         for event in MONITORED_EVENTS {
-            let hook = SetWinEventHook(
-                event,
-                event,
-                null_mut(),
-                Some(window_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-            );
-            if hook.is_null() {
-                return Err(tr(
-                    "无法注册窗口事件监听",
-                    "Could not register window event monitoring",
-                )
-                .into());
-            }
-            monitor.hooks.push(hook);
+            monitor.hooks.push(install_hook(event)?);
         }
         Ok(monitor)
     }
 
+    // 只有容器需要跟随目标尺寸变化，在修改窗口前确保监听已就绪
+    pub fn watch_container_locations(&mut self) -> Result<(), String> {
+        if self.location_hook.is_none() {
+            self.location_hook = Some(install_hook(EVENT_OBJECT_LOCATIONCHANGE)?);
+        }
+        Ok(())
+    }
+
     pub fn set_targets(&mut self, targets: impl IntoIterator<Item = (HWND, usize, bool, bool)>) {
-        let targets: HashMap<usize, Target> = targets
-            .into_iter()
-            .filter(|(hwnd, _, _, _)| !hwnd.is_null())
-            .map(|(hwnd, token, maintain, container)| {
-                (
+        let mut has_container = false;
+        // 迭代器会调用窗口 API，取到单个结果后再借用收件箱
+        for (hwnd, token, maintain, container) in targets {
+            if hwnd.is_null() {
+                continue;
+            }
+            has_container |= container;
+            EVENTS.with_borrow_mut(|events| {
+                events.targets.insert(
                     hwnd as usize,
                     Target {
                         token,
                         maintain,
                         container,
+                        live: true,
                     },
-                )
-            })
-            .collect();
-        self.checks.retain(|hwnd, check| {
-            targets.get(hwnd).is_some_and(|target| {
-                target.token == check.token && target.maintain && !target.container
-            })
-        });
-        EVENTS.with(|events| {
-            let mut events = events.borrow_mut();
+                );
+            });
+        }
+        EVENTS.with_borrow_mut(|events| {
+            let targets = &mut events.targets;
+            targets.retain(|_, target| std::mem::take(&mut target.live));
+            self.checks.retain(|hwnd, check| {
+                targets.get(hwnd).is_some_and(|target| {
+                    target.token == check.token && target.maintain && !target.container
+                })
+            });
             events.pending.retain(|(hwnd, token), pending| {
                 let Some(target) = targets.get(hwnd) else {
                     return false;
@@ -212,20 +228,42 @@ impl WindowEvents {
                 true
             });
             if targets.is_empty() {
+                targets.shrink_to_fit();
                 self.checks.shrink_to_fit();
                 events.pending.shrink_to_fit();
             }
-            events.targets = targets;
+        });
+        if !has_container {
+            self.stop_watching_locations();
+        }
+    }
+
+    fn stop_watching_locations(&mut self) {
+        if let Some(hook) = self.location_hook {
+            if unsafe { UnhookWinEvent(hook) } != 0 {
+                self.location_hook = None;
+            }
+        }
+    }
+
+    pub fn notification_failed(sink: HWND, message: u32) {
+        EVENTS.with(|events| {
+            if let Ok(mut events) = events.try_borrow_mut() {
+                if events.sink == sink as usize && events.message == message {
+                    events.notification_posted = false;
+                }
+            }
         });
     }
 
-    pub fn take_ready(&mut self) -> WindowEventUpdates {
+    pub fn take_ready(&mut self, defer_moves: bool) -> WindowEventUpdates {
         let now = Instant::now();
         let mut updates = WindowEventUpdates::default();
         EVENTS.with_borrow_mut(|events| {
             events.notification_posted = false;
             updates.refresh_list = !events.pending.is_empty();
-            updates.has_window_events = updates.refresh_list;
+            updates.sync_containers = updates.refresh_list
+                && (defer_moves || events.pending.values().any(|event| event.full_sync));
             // 仅处理内存中的事件，复用队列容量，释放借用后再调用窗口 API
             for ((hwnd, token), pending) in events.pending.drain() {
                 let target = events
@@ -239,19 +277,24 @@ impl WindowEvents {
                 if pending.cancel_prior_checks {
                     self.checks.remove(&hwnd);
                 }
-                if !target.maintain || !pending.request_maintenance {
+                if !target.maintain {
                     continue;
                 }
                 if target.container {
-                    // 容器按当前事件同步状态，不建立透明度恢复或短时补检批次
+                    // 仅位置变化时只同步发生移动的宿主，选窗期间仍合并到结束时处理
                     self.checks.remove(&hwnd);
-                    updates.queue_ready(hwnd, token);
+                    if !updates.sync_containers || pending.request_maintenance {
+                        updates.ready.push((hwnd as HWND, token));
+                    }
                     if pending.request_taskbar {
                         updates.taskbar.push((hwnd as HWND, token));
                     }
                     continue;
                 }
-                // 新活动先结算已到期批次，不能吞掉旧批次的最终任务栏维护
+                if !pending.request_maintenance {
+                    continue;
+                }
+                // 结算旧批次的任务栏维护，透明度由新批次的即时检查一并处理
                 if self
                     .checks
                     .get(&hwnd)
@@ -284,15 +327,17 @@ impl WindowEvents {
         });
 
         self.checks.retain(|hwnd, check| {
+            // 每个句柄只有一个批次，容器已从 checks 移除，无需线性扫描去重
+            if check.deadline() > now {
+                return true;
+            }
+            updates.ready.push((*hwnd as HWND, check.token));
             if check.ends_at <= now {
                 updates.finish_batch(*hwnd, check);
                 return false;
             }
-            if check.next_check <= now {
-                updates.queue_ready(*hwnd, check.token);
-                // 从本次消费时间安排下一次检查，消息阻塞后不补跑漏掉的检查
-                check.next_check = now + Duration::from_millis(CHECK_INTERVAL_MS);
-            }
+            // 从本次消费时间安排下一次检查，消息阻塞后不补跑漏掉的检查
+            check.next_check = now + Duration::from_millis(CHECK_INTERVAL_MS);
             true
         });
         updates
@@ -318,6 +363,7 @@ impl Drop for WindowEvents {
     fn drop(&mut self) {
         // 先停止回调投递，再在注册线程释放 hooks
         EVENTS.with(|events| *events.borrow_mut() = EventInbox::default());
+        self.stop_watching_locations();
         for hook in self.hooks.drain(..) {
             unsafe {
                 UnhookWinEvent(hook);
@@ -331,39 +377,59 @@ fn replacing_window_token_discards_old_events_and_scheduled_checks() {
     let hwnd = 17 as HWND;
     let mut monitor = WindowEvents {
         hooks: Vec::new(),
+        location_hook: None,
         checks: HashMap::new(),
         _registration_thread: PhantomData,
     };
-    let show = |token| {
+    let record = |token, event| {
         EVENTS.with(|events| {
             events
                 .borrow_mut()
                 .pending
                 .entry((hwnd as usize, token))
                 .or_default()
-                .record(EVENT_OBJECT_SHOW, true);
+                .record(event, true);
         });
     };
     monitor.set_targets([(hwnd, 1, true, false)]);
-    show(1);
-    assert_eq!(monitor.take_ready().ready, [(hwnd, 1)]);
+    record(1, EVENT_OBJECT_SHOW);
+    assert_eq!(monitor.take_ready(false).ready, [(hwnd, 1)]);
     assert!(monitor.next_delay_ms().is_some());
-    show(1);
+    monitor.checks.get_mut(&(hwnd as usize)).unwrap().ends_at = Instant::now();
+    record(1, EVENT_OBJECT_SHOW);
+    let renewed = monitor.take_ready(false);
+    assert_eq!(renewed.ready, [(hwnd, 1)]);
+    assert_eq!(renewed.taskbar, [(hwnd, 1)]);
+    assert!(monitor.next_delay_ms().is_some());
+    record(1, EVENT_OBJECT_SHOW);
     monitor.set_targets([(hwnd, 2, true, true)]);
     assert!(monitor.next_delay_ms().is_none());
-    let stale = monitor.take_ready();
-    assert!(!stale.has_window_events);
+    let stale = monitor.take_ready(false);
+    assert!(!stale.sync_containers);
     assert!(stale.ready.is_empty() && stale.taskbar.is_empty());
-    show(2);
-    let current = monitor.take_ready();
+    record(2, EVENT_OBJECT_SHOW);
+    let current = monitor.take_ready(false);
     assert_eq!(current.ready, [(hwnd, 2)]);
     assert_eq!(current.taskbar, [(hwnd, 2)]);
     assert!(monitor.next_delay_ms().is_none());
-    assert!(!monitor.take_ready().has_window_events);
+    assert!(!monitor.take_ready(false).sync_containers);
+    record(2, EVENT_OBJECT_LOCATIONCHANGE);
+    let moved = monitor.take_ready(false);
+    assert!(moved.refresh_list && !moved.sync_containers);
+    assert_eq!(moved.ready, [(hwnd, 2)]);
+    assert!(moved.taskbar.is_empty() && monitor.next_delay_ms().is_none());
+    record(2, EVENT_OBJECT_LOCATIONCHANGE);
+    let deferred = monitor.take_ready(true);
+    assert!(deferred.sync_containers && deferred.ready.is_empty());
+    record(2, EVENT_OBJECT_LOCATIONCHANGE);
+    record(2, EVENT_OBJECT_HIDE);
+    let hidden = monitor.take_ready(false);
+    assert!(hidden.sync_containers && hidden.ready.is_empty());
     assert!(EVENTS.with_borrow(|events| events.pending.capacity() > 0));
     monitor.set_targets([]);
     assert_eq!(EVENTS.with_borrow(|events| events.pending.capacity()), 0);
     assert_eq!(monitor.checks.capacity(), 0);
+    assert_eq!(EVENTS.with_borrow(|events| events.targets.capacity()), 0);
 }
 
 unsafe extern "system" fn window_event(
@@ -375,8 +441,7 @@ unsafe extern "system" fn window_event(
     _event_thread: u32,
     _event_time: u32,
 ) {
-    if hwnd.is_null() || object != OBJID_WINDOW || child != 0 || !MONITORED_EVENTS.contains(&event)
-    {
+    if hwnd.is_null() || object != OBJID_WINDOW || child != 0 {
         return;
     }
     let notification = EVENTS.with(|events| {
@@ -405,13 +470,7 @@ unsafe extern "system" fn window_event(
     if let Some((sink, message)) = notification {
         // 释放 TLS 借用后再调用 Win32，防止可重入回调借用冲突
         if PostMessageW(sink as HWND, message, 0, 0) == 0 {
-            EVENTS.with(|events| {
-                if let Ok(mut events) = events.try_borrow_mut() {
-                    if events.sink == sink && events.message == message {
-                        events.notification_posted = false;
-                    }
-                }
-            });
+            WindowEvents::notification_failed(sink as HWND, message);
         }
     }
 }

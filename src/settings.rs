@@ -47,6 +47,7 @@ pub struct Settings {
     pub language: Language,
     pub default_container: bool,
     pub close_to_tray: bool,
+    pub hide_from_taskbar: bool,
     pub self_transparency: u8,
     pub show_icons: bool,
     pub show_window_name: bool,
@@ -68,6 +69,7 @@ impl Default for Settings {
             language: Language::default(),
             default_container: false,
             close_to_tray: true,
+            hide_from_taskbar: false,
             self_transparency: 0,
             show_icons: false,
             show_window_name: true,
@@ -170,10 +172,11 @@ impl Settings {
             tr("设置临时文件", "temporary settings file"),
         )?;
         let mut content = format!(
-            "; Trans settings\nlanguage={}\ndefault_container={}\nclose_to_tray={}\nself_transparency={}\nshow_icons={}\nshow_window_name={}\nprivacy_mode={}\nrestore_hotkey={}\npreset_1={}\npreset_2={}\npreset_3={}\npreset_4={}\npreset_5={}\nmini_mode={}\nmini_horizontal={}\nmini_vertical_layout={}\n",
+            "; Trans settings\nlanguage={}\ndefault_container={}\nclose_to_tray={}\nhide_from_taskbar={}\nself_transparency={}\nshow_icons={}\nshow_window_name={}\nprivacy_mode={}\nrestore_hotkey={}\npreset_1={}\npreset_2={}\npreset_3={}\npreset_4={}\npreset_5={}\nmini_mode={}\nmini_horizontal={}\nmini_vertical_layout={}\n",
             self.language.as_str(),
             self.default_container,
             self.close_to_tray,
+            self.hide_from_taskbar,
             self.self_transparency,
             self.show_icons,
             self.show_window_name,
@@ -357,6 +360,9 @@ fn parse_settings(content: &str) -> Result<Settings, String> {
             "close_to_tray" => {
                 settings.close_to_tray = parse_bool(value, key, index + 1)?;
             }
+            "hide_from_taskbar" => {
+                settings.hide_from_taskbar = parse_bool(value, key, index + 1)?;
+            }
             "self_transparency" => {
                 settings.self_transparency = value
                     .parse::<u8>()
@@ -408,6 +414,8 @@ fn parse_settings(content: &str) -> Result<Settings, String> {
             _ => {}
         }
     }
+    // 读取全部配置后再处理依赖，避免手动调换两行顺序时意外隐藏任务栏入口
+    settings.hide_from_taskbar &= settings.close_to_tray;
     Ok(settings)
 }
 
@@ -423,6 +431,7 @@ fn known_key(key: &str) -> bool {
             | "mini_vertical_layout"
             | "default_container"
             | "close_to_tray"
+            | "hide_from_taskbar"
             | "self_transparency"
             | "show_icons"
             | "show_window_name"
@@ -562,6 +571,7 @@ mod tests {
         assert_eq!(settings.language, Language::Chinese);
         assert!(!settings.default_container);
         assert!(settings.close_to_tray);
+        assert!(!settings.hide_from_taskbar);
         assert_eq!(settings.self_transparency, 0);
         assert!(!settings.show_icons);
         assert!(!settings.privacy_mode);
@@ -569,6 +579,26 @@ mod tests {
         assert_eq!(settings.mini_horizontal_window, None);
         assert_eq!(settings.restore_hotkey, Some(Hotkey::default()));
         assert_eq!(settings.preset_levels, DEFAULT_PRESET_LEVELS);
+    }
+
+    #[test]
+    fn hiding_trans_from_taskbar_requires_close_to_tray_in_any_key_order() {
+        assert!(
+            !parse_settings("close_to_tray=true")
+                .unwrap()
+                .hide_from_taskbar
+        );
+        for close in [false, true] {
+            for hide in [false, true] {
+                let parent = format!("close_to_tray={close}");
+                let child = format!("hide_from_taskbar={hide}");
+                for text in [format!("{parent}\n{child}"), format!("{child}\n{parent}")] {
+                    let settings = parse_settings(&text).unwrap();
+                    assert_eq!(settings.close_to_tray, close);
+                    assert_eq!(settings.hide_from_taskbar, close && hide);
+                }
+            }
+        }
     }
 
     #[test]
@@ -643,6 +673,7 @@ mod tests {
         assert_eq!(settings.language, Language::English);
         assert_eq!(settings.default_container, defaults.default_container);
         assert_eq!(settings.close_to_tray, defaults.close_to_tray);
+        assert_eq!(settings.hide_from_taskbar, defaults.hide_from_taskbar);
         assert_eq!(settings.self_transparency, defaults.self_transparency);
         assert_eq!(settings.show_icons, defaults.show_icons);
         assert_eq!(settings.privacy_mode, defaults.privacy_mode);
@@ -667,6 +698,7 @@ mod tests {
             ("language", "en"),
             ("default_container", "true"),
             ("close_to_tray", "true"),
+            ("hide_from_taskbar", "true"),
             ("self_transparency", "0"),
             ("show_icons", "false"),
             ("privacy_mode", "false"),
@@ -710,6 +742,7 @@ mod tests {
         for key in [
             "default_container",
             "close_to_tray",
+            "hide_from_taskbar",
             "self_transparency",
             "show_icons",
             "privacy_mode",
@@ -767,6 +800,7 @@ mod tests {
         for key in [
             "default_container",
             "close_to_tray",
+            "hide_from_taskbar",
             "show_icons",
             "privacy_mode",
         ] {

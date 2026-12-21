@@ -1,6 +1,7 @@
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
+use std::rc::Rc;
 
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -11,12 +12,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::list_layout::{set_list_cell, set_list_percent};
 use crate::localization::tr;
 use crate::ui_theme;
-use crate::window_control::WindowInfo;
+use crate::window_control::{ChangedWindowInfo, WindowInfo};
 
 pub struct Entry {
     pub identity: (HWND, u32, u32),
     pub token: usize,
-    pub title: String,
+    pub title: Rc<str>,
     pub transparency: u8,
     pub image: i32,
 }
@@ -177,6 +178,32 @@ impl MiniList {
         self.dirty
     }
 
+    pub unsafe fn clear(&mut self) {
+        if !self.entries.is_empty() || self.dirty {
+            self.dirty = true;
+            self.entries = Vec::new();
+            self.dirty = SendMessageW(self.hwnd, LVM_DELETEALLITEMS, 0, 0) == 0;
+        }
+    }
+
+    pub unsafe fn update_title(&mut self, index: usize, row: &ChangedWindowInfo, title: Rc<str>) {
+        let Some(entry) = self
+            .entries
+            .get_mut(index)
+            .filter(|entry| entry.identity == row.window.identity() && entry.token == row.token)
+        else {
+            self.dirty = true;
+            return;
+        };
+        if !self.dirty && entry.title != title {
+            if set_list_cell(self.hwnd, index, 0, &title) {
+                entry.title = title;
+            } else {
+                self.dirty = true;
+            }
+        }
+    }
+
     // 调用方已确认身份与顺序不变，写入失败后由完整同步恢复
     pub unsafe fn update_percent(&mut self, index: usize, percent: u8) -> bool {
         if self.dirty || index >= self.entries.len() || !set_list_percent(self.hwnd, index, percent)
@@ -233,7 +260,7 @@ impl MiniList {
         self.entries = entries;
         self.dirty = false;
         if rebuild {
-            self.select_index(selected);
+            crate::list_layout::select_row(self.hwnd, selected);
         }
         drop(redraw);
         self.fit_columns();
@@ -274,25 +301,17 @@ impl MiniList {
         if rebuild && SendMessageW(self.hwnd, LVM_DELETEALLITEMS, 0, 0) == 0 {
             return false;
         }
+        let mut text = Vec::new();
         for (index, entry) in entries.iter().enumerate() {
             if rebuild {
-                let mut text = wide(&entry.title);
-                let item = LVITEMW {
-                    mask: LVIF_TEXT | LVIF_PARAM | LVIF_IMAGE | LVIF_INDENT,
-                    iItem: index as i32,
-                    pszText: text.as_mut_ptr(),
-                    lParam: entry.identity.0 as isize,
-                    iImage: entry.image,
-                    iIndent: 0,
-                    ..zeroed()
-                };
-                if SendMessageW(
+                if !crate::list_layout::insert_row(
                     self.hwnd,
-                    LVM_INSERTITEMW,
-                    0,
-                    &item as *const LVITEMW as isize,
-                ) != index as isize
-                {
+                    index,
+                    entry.identity.0,
+                    entry.image,
+                    &entry.title,
+                    &mut text,
+                ) {
                     return false;
                 }
             } else {
@@ -330,37 +349,12 @@ impl MiniList {
         if self.dirty {
             return;
         }
-        self.select_index(window.and_then(|window| {
+        let index = window.and_then(|window| {
             self.entries
                 .iter()
                 .position(|entry| entry.identity == window.identity())
-        }));
-    }
-
-    unsafe fn select_index(&self, index: Option<usize>) {
-        let clear = LVITEMW {
-            stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-            ..zeroed()
-        };
-        SendMessageW(
-            self.hwnd,
-            LVM_SETITEMSTATE,
-            usize::MAX,
-            &clear as *const LVITEMW as isize,
-        );
-        if let Some(index) = index {
-            let selected = LVITEMW {
-                stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                state: LVIS_SELECTED | LVIS_FOCUSED,
-                ..zeroed()
-            };
-            SendMessageW(
-                self.hwnd,
-                LVM_SETITEMSTATE,
-                index,
-                &selected as *const LVITEMW as isize,
-            );
-        }
+        });
+        crate::list_layout::select_row(self.hwnd, index);
     }
 
     pub unsafe fn fit_columns(&self) {
