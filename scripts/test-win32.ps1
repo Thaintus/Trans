@@ -463,18 +463,20 @@ try {
     $trayBounds = [TransSmokeNativeV1]::Bounds($tray)
     $hideTaskbar = Get-Control 162
     $hideBounds = [TransSmokeNativeV1]::Bounds($hideTaskbar)
-    $dpi = [TransSmokeNativeV1]::GetDpiForWindow($tray)
-    $indent = [Math]::Floor((13 * $dpi + 48) / 96) + [Math]::Floor((6 * $dpi + 48) / 96)
     $privacyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 144))
+    $hotkeyTitle = Get-Control 145
+    $hotkeyTitleTop = [TransSmokeNativeV1]::Bounds($hotkeyTitle).Top
     $autostartBounds = [TransSmokeNativeV1]::Bounds($autostart)
     $iconsBounds = [TransSmokeNativeV1]::Bounds((Get-Control 143))
     Assert-Smoke ($trayBounds.Bottom -le $hideBounds.Top -and
-        $hideBounds.Left -eq $trayBounds.Left + $indent -and $hideBounds.Right -eq $trayBounds.Right -and
+        $hideBounds.Left -eq $trayBounds.Left -and $hideBounds.Left -eq $privacyBounds.Left -and
+        $hideBounds.Right -eq $trayBounds.Right -and
         $hideBounds.Bottom -le $privacyBounds.Top -and
         $privacyBounds.Bottom -le $iconsBounds.Top -and
         $iconsBounds.Bottom -le $autostartBounds.Top -and
         $autostartBounds.Left -eq $trayBounds.Left) 'privacy_before_icons_and_autostart_last'
     Assert-Smoke ((Get-Caption 162) -eq '隐藏任务栏' -and
+        [TransSmokeNativeV1]::IsWindowVisible($hideTaskbar) -and
         [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) -and
         [TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 0) 'legacy_profile_keeps_taskbar_button'
     # 独立桌面未提供系统托盘时，只验证父子选项联动
@@ -485,13 +487,22 @@ try {
             [TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 1) 'hiding_taskbar_keeps_window_visible'
     }
     Click-Control 142
-    Wait-Smoke { -not [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) } 'taskbar option disabled'
+    Wait-Smoke { -not [TransSmokeNativeV1]::IsWindowVisible($hideTaskbar) } 'taskbar option collapsed'
+    $collapsedPrivacy = [TransSmokeNativeV1]::Bounds((Get-Control 144))
+    $headingShift = $hotkeyTitleTop - [TransSmokeNativeV1]::Bounds($hotkeyTitle).Top
+    Assert-Smoke (-not [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) -and
+        $collapsedPrivacy.Top -eq $hideBounds.Top -and
+        [Math]::Abs($headingShift - ($privacyBounds.Top - $hideBounds.Top)) -le 1) 'collapsed_taskbar_option_leaves_no_gap'
     $disabledTraySettings = [IO.File]::ReadAllText($settingsPath)
     Assert-Smoke ([TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 0 -and
         $disabledTraySettings -match '(?m)^close_to_tray=false\r?$' -and
         $disabledTraySettings -match '(?m)^hide_from_taskbar=false\r?$') 'disabling_tray_clears_taskbar_preference'
     Click-Control 142
-    Wait-Smoke { [TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) } 'taskbar option enabled again'
+    Wait-Smoke { [TransSmokeNativeV1]::IsWindowVisible($hideTaskbar) } 'taskbar option expanded again'
+    Assert-Smoke ([TransSmokeNativeV1]::IsWindowEnabled($hideTaskbar) -and
+        [TransSmokeNativeV1]::Bounds($hideTaskbar).Equals($hideBounds) -and
+        [TransSmokeNativeV1]::Bounds((Get-Control 144)).Equals($privacyBounds) -and
+        [TransSmokeNativeV1]::Bounds($hotkeyTitle).Top -eq $hotkeyTitleTop) 'expanded_taskbar_option_restores_layout'
     Assert-Smoke ([TransSmokeNativeV1]::Send($hideTaskbar, 0x00F0, 0, 0) -eq 0) 'reenabling_tray_keeps_taskbar_button'
     $infoBounds = Assert-PathButton '复制当前程序路径' 'path_button_aligned_chinese'
     $expectedLanguageHeight = [int][Math]::Round(32 * [TransSmokeNativeV1]::GetDpiForWindow($languageCombo) / 96)

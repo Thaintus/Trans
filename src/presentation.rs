@@ -4,7 +4,7 @@ use std::ptr::null_mut;
 use std::rc::Rc;
 use std::time::Instant;
 
-use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HANDLE, HWND};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HANDLE};
 use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
@@ -14,47 +14,16 @@ use windows_sys::Win32::UI::Controls::{
     ImageList_ReplaceIcon, HIMAGELIST, ILC_COLOR32, ILC_MASK,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetClassLongPtrW, GetPropW, GetWindowThreadProcessId, IsWindow, LoadIconW, RemovePropW,
-    SendMessageTimeoutW, SetPropW, GCLP_HICON, GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL,
-    ICON_SMALL2, IDI_APPLICATION, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, WM_GETICON,
+    GetClassLongPtrW, GetPropW, LoadIconW, RemovePropW, SendMessageTimeoutW, SetPropW, GCLP_HICON,
+    GCLP_HICONSM, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2, IDI_APPLICATION, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SMTO_ERRORONEXIT, WM_GETICON,
 };
 
 use crate::localization::tr;
-use crate::window_control::WindowInfo;
+use crate::window_control::{WindowIdentity, WindowInfo};
 
 const ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 const ICON_TIMEOUT_MS: u32 = 30;
-
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-struct WindowKey {
-    hwnd: usize,
-    process_id: u32,
-    thread_id: u32,
-}
-
-impl WindowKey {
-    fn of(window: &WindowInfo) -> Self {
-        Self {
-            hwnd: window.hwnd as usize,
-            process_id: window.process_id,
-            thread_id: window.thread_id,
-        }
-    }
-
-    fn matches(self) -> bool {
-        let hwnd = self.hwnd as HWND;
-        let mut process_id = 0;
-        unsafe {
-            !hwnd.is_null()
-                && IsWindow(hwnd) != 0
-                && GetWindowThreadProcessId(hwnd, &mut process_id) == self.thread_id
-                && self.thread_id != 0
-                && process_id == self.process_id
-                && process_id != 0
-                && process_id != GetCurrentProcessId()
-        }
-    }
-}
 
 struct PrivateName {
     cookie: usize,
@@ -63,7 +32,7 @@ struct PrivateName {
 
 pub(crate) struct PrivacyNames {
     property_name: Vec<u16>,
-    names: HashMap<WindowKey, PrivateName>,
+    names: HashMap<WindowIdentity, PrivateName>,
     used_names: HashSet<[u8; 7]>,
     next_cookie: usize,
     next_sweep: usize,
@@ -91,8 +60,8 @@ impl PrivacyNames {
 
     // 独立 cookie 在未登记到已登记的切换中保持不变，不依赖控制器 token
     pub(crate) fn title(&mut self, window: &WindowInfo) -> Result<Rc<str>, String> {
-        let key = WindowKey::of(window);
-        if !key.matches() {
+        let key = window.identity();
+        if !key.matches_external() {
             return Err(tr(
                 "窗口身份已变化，无法生成隐私名称",
                 "The window identity changed; a private name cannot be generated",
@@ -101,14 +70,14 @@ impl PrivacyNames {
         }
         if let Some(name) = self.names.get(&key) {
             let cookie = unsafe { GetPropW(window.hwnd, self.property_name.as_ptr()) };
-            if cookie as usize == name.cookie && key.matches() {
+            if cookie as usize == name.cookie && key.matches_external() {
                 return Ok(Rc::clone(&name.title));
             }
         }
         let title = self.unused_name()?;
         // 仅分配新代号时分批清理失效窗口，存活窗口和本次会话用过的代号仍保留
         if self.names.len() >= self.next_sweep {
-            self.names.retain(|key, _| key.matches());
+            self.names.retain(|key, _| key.matches_external());
             self.next_sweep = self.names.len().saturating_mul(2).max(32);
             self.names.shrink_to(self.next_sweep);
         }
@@ -117,7 +86,7 @@ impl PrivacyNames {
             "隐私窗口标记已耗尽，无法生成隐私名称",
             "Privacy markers are exhausted; a private name cannot be generated",
         ))?;
-        if !key.matches() {
+        if !key.matches_external() {
             return Err(tr(
                 "窗口身份已变化，无法生成隐私名称",
                 "The window identity changed; a private name cannot be generated",
@@ -136,7 +105,7 @@ impl PrivacyNames {
                     GetLastError()
                 ));
             }
-            if !key.matches()
+            if !key.matches_external()
                 || GetPropW(window.hwnd, self.property_name.as_ptr()) as usize != cookie
             {
                 return Err(tr("窗口身份或隐私标记已变化，无法生成隐私名称", "The window identity or privacy marker changed; a private name cannot be generated").into());
@@ -174,11 +143,11 @@ impl PrivacyNames {
 impl Drop for PrivacyNames {
     fn drop(&mut self) {
         for (key, name) in &self.names {
-            if key.matches() {
+            if key.matches_external() {
                 unsafe {
-                    let hwnd = key.hwnd as HWND;
+                    let hwnd = key.hwnd;
                     if GetPropW(hwnd, self.property_name.as_ptr()) as usize == name.cookie
-                        && key.matches()
+                        && key.matches_external()
                     {
                         RemovePropW(hwnd, self.property_name.as_ptr());
                     }
@@ -198,7 +167,7 @@ struct CachedIcon {
 pub(crate) struct IconList {
     handle: HIMAGELIST,
     dpi: u32,
-    icons: HashMap<WindowKey, CachedIcon>,
+    icons: HashMap<WindowIdentity, CachedIcon>,
     free_indices: BinaryHeap<i32>,
     _thread: PhantomData<Rc<()>>,
 }
@@ -234,8 +203,8 @@ impl IconList {
     }
 
     pub(crate) fn icon_index(&mut self, window: &WindowInfo, token: usize) -> i32 {
-        let key = WindowKey::of(window);
-        if !key.matches() {
+        let key = window.identity();
+        if !key.matches_external() {
             return 0;
         }
         if let Some(cached) = self.icons.get_mut(&key) {
@@ -248,7 +217,7 @@ impl IconList {
         }
         self.remove_cached(key);
         let icon = window_icon(window, self.dpi);
-        let index = if icon.is_null() || !key.matches() {
+        let index = if icon.is_null() || !key.matches_external() {
             0
         } else {
             let free = self.free_indices.pop();
@@ -263,7 +232,7 @@ impl IconList {
                 index
             }
         };
-        if key.matches() {
+        if key.matches_external() {
             self.icons.insert(
                 key,
                 CachedIcon {
@@ -285,12 +254,12 @@ impl IconList {
         I: IntoIterator<Item = (&'a WindowInfo, usize)>,
     {
         for (window, token) in windows {
-            if let Some(icon) = self.icons.get_mut(&WindowKey::of(window)) {
+            if let Some(icon) = self.icons.get_mut(&window.identity()) {
                 icon.live = compatible_tokens(icon.token, token);
             }
         }
         self.icons.retain(|key, icon| {
-            let keep = std::mem::take(&mut icon.live) && key.matches();
+            let keep = std::mem::take(&mut icon.live) && key.matches_external();
             if !keep && icon.index > 0 {
                 self.free_indices.push(icon.index);
             }
@@ -299,7 +268,7 @@ impl IconList {
         self.trim_unused_tail();
     }
 
-    fn remove_cached(&mut self, key: WindowKey) {
+    fn remove_cached(&mut self, key: WindowIdentity) {
         if let Some(icon) = self.icons.remove(&key) {
             if icon.index > 0 {
                 self.free_indices.push(icon.index);
@@ -377,10 +346,10 @@ fn random_name() -> Result<[u8; 7], String> {
 }
 
 fn window_icon(window: &WindowInfo, dpi: u32) -> HICON {
-    let key = WindowKey::of(window);
+    let key = window.identity();
     let started = Instant::now();
     for size in [ICON_SMALL2, ICON_SMALL, ICON_BIG] {
-        if !key.matches() {
+        if !key.matches_external() {
             return null_mut();
         }
         let elapsed = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
@@ -400,7 +369,7 @@ fn window_icon(window: &WindowInfo, dpi: u32) -> HICON {
                 &mut icon,
             )
         };
-        if !key.matches() {
+        if !key.matches_external() {
             return null_mut();
         }
         if result == 0 {
@@ -411,11 +380,11 @@ fn window_icon(window: &WindowInfo, dpi: u32) -> HICON {
         }
     }
     for slot in [GCLP_HICONSM, GCLP_HICON] {
-        if !key.matches() {
+        if !key.matches_external() {
             return null_mut();
         }
         let icon = unsafe { GetClassLongPtrW(window.hwnd, slot) };
-        if !key.matches() {
+        if !key.matches_external() {
             return null_mut();
         }
         if icon != 0 {

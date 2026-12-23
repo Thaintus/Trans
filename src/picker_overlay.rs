@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::localization::tr;
-use crate::window_control::WindowInfo;
+use crate::window_control::WindowIdentity;
 
 const CLASS_NAME: &str = "Trans.PickerOverlay.1";
 const ACCENT: u32 = 0x00d96c26;
@@ -37,7 +37,7 @@ static CLASS_REGISTERED: OnceLock<Result<(), String>> = OnceLock::new();
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(1);
 
 struct ShownTarget {
-    identity: (HWND, u32, u32),
+    identity: WindowIdentity,
     bounds: RECT,
     border_dpi: [u32; 4],
 }
@@ -120,15 +120,22 @@ impl PickerOverlay {
         }
     }
 
-    pub fn show(&mut self, target: &WindowInfo) -> Result<(), String> {
+    pub fn show(&mut self, target: Option<WindowIdentity>) -> Result<(), String> {
+        let Some(target) = target else {
+            if self.shown.is_some() {
+                self.hide();
+            }
+            return Ok(());
+        };
         let result = self.show_target(target);
         if result.is_err() {
+            // 显示部分边框后也可能失败，不能只看已完成的显示记录
             self.hide();
         }
         result
     }
 
-    fn show_target(&mut self, target: &WindowInfo) -> Result<(), String> {
+    fn show_target(&mut self, target: WindowIdentity) -> Result<(), String> {
         validate_target(target)?;
         if self.borders.iter().any(|border| !self.owns(*border)) {
             return Err(tr(
@@ -155,7 +162,7 @@ impl PickerOverlay {
             .into());
         };
         if self.shown.as_ref().is_some_and(|shown| {
-            shown.identity == target.identity()
+            shown.identity == target
                 && same_bounds(&shown.bounds, &bounds)
                 && self
                     .borders
@@ -246,14 +253,14 @@ impl PickerOverlay {
             .into());
         }
         self.shown = Some(ShownTarget {
-            identity: target.identity(),
+            identity: target,
             bounds,
             border_dpi,
         });
         Ok(())
     }
 
-    pub fn hide(&mut self) {
+    fn hide(&mut self) {
         self.shown = None;
         for border in self.borders {
             if self.owns(border) {
@@ -315,14 +322,9 @@ fn register_class() -> Result<(), String> {
         .clone()
 }
 
-fn validate_target(target: &WindowInfo) -> Result<(), String> {
+fn validate_target(target: WindowIdentity) -> Result<(), String> {
     unsafe {
-        let mut process_id = 0;
-        if target.hwnd.is_null()
-            || IsWindow(target.hwnd) == 0
-            || GetWindowThreadProcessId(target.hwnd, &mut process_id) != target.thread_id
-            || process_id != target.process_id
-            || process_id == GetCurrentProcessId()
+        if !target.matches_external()
             || GetAncestor(target.hwnd, GA_ROOT) != target.hwnd
             || IsWindowVisible(target.hwnd) == 0
             || IsIconic(target.hwnd) != 0

@@ -12,20 +12,45 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use crate::list_layout::{set_list_cell, set_list_percent};
 use crate::localization::tr;
 use crate::ui_theme;
-use crate::window_control::{ChangedWindowInfo, WindowInfo};
+use crate::window_control::{ChangedWindowInfo, WindowIdentity, WindowInfo};
 
 pub struct Entry {
-    pub identity: (HWND, u32, u32),
+    pub identity: WindowIdentity,
     pub token: usize,
     pub title: Rc<str>,
     pub transparency: u8,
     pub image: i32,
 }
 
+impl Entry {
+    fn key(&self) -> (WindowIdentity, usize) {
+        (self.identity, self.token)
+    }
+}
+
+#[derive(Default)]
+struct ListPosition {
+    top: usize,
+    first: Option<(WindowIdentity, usize)>,
+    selected: Option<(WindowIdentity, usize)>,
+}
+
+impl ListPosition {
+    fn resolve(&self, entries: &[Entry]) -> (usize, Option<usize>) {
+        let find = |key| entries.iter().position(|entry| entry.key() == key);
+        let top = self
+            .first
+            .and_then(find)
+            .unwrap_or_else(|| self.top.min(entries.len().saturating_sub(1)));
+        (top, self.selected.and_then(find))
+    }
+}
+
 // HWND 和图标列表由 App 管理，此处仅维护行数据和布局
 pub struct MiniList {
     hwnd: HWND,
     entries: Vec<Entry>,
+    position: ListPosition,
     dirty: bool,
     fitting: Cell<bool>,
 }
@@ -58,10 +83,6 @@ impl Drop for RedrawGuard {
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
-}
-
-fn same_entry(left: &Entry, right: &Entry) -> bool {
-    left.identity == right.identity && left.token == right.token
 }
 
 pub(crate) fn content_widths(capacity: i32, dpi: u32, show_icons: bool) -> [i32; 2] {
@@ -159,6 +180,7 @@ impl MiniList {
         let list = Self {
             hwnd,
             entries: Vec::new(),
+            position: ListPosition::default(),
             dirty: true,
             fitting: Cell::new(false),
         };
@@ -178,12 +200,32 @@ impl MiniList {
         self.dirty
     }
 
-    pub unsafe fn clear(&mut self) {
-        if !self.entries.is_empty() || self.dirty {
-            self.dirty = true;
-            self.entries = Vec::new();
-            self.dirty = SendMessageW(self.hwnd, LVM_DELETEALLITEMS, 0, 0) == 0;
+    unsafe fn remember_position(&mut self) {
+        if !self.dirty {
+            let top = SendMessageW(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+            let selected = SendMessageW(
+                self.hwnd,
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as isize,
+            );
+            self.position = ListPosition {
+                top,
+                first: self.entries.get(top).map(Entry::key),
+                selected: usize::try_from(selected)
+                    .ok()
+                    .and_then(|i| self.entries.get(i))
+                    .map(Entry::key),
+            };
         }
+    }
+
+    // 退出迷你模式只保留首行和选中项身份，重新进入时按令牌恢复
+    pub unsafe fn suspend(&mut self) {
+        self.remember_position();
+        self.dirty = true;
+        self.entries = Vec::new();
+        SendMessageW(self.hwnd, LVM_DELETEALLITEMS, 0, 0);
     }
 
     pub unsafe fn update_title(&mut self, index: usize, row: &ChangedWindowInfo, title: Rc<str>) {
@@ -221,23 +263,10 @@ impl MiniList {
             || !entries
                 .iter()
                 .zip(&self.entries)
-                .all(|(left, right)| same_entry(left, right));
+                .all(|(left, right)| left.key() == right.key());
         let (top, selected) = if rebuild && !entries.is_empty() {
-            let new_index = |index| {
-                let previous = self.entry(index)?;
-                entries.iter().position(|entry| same_entry(entry, previous))
-            };
-            let old_top = SendMessageW(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
-            let selected = SendMessageW(
-                self.hwnd,
-                LVM_GETNEXTITEM,
-                usize::MAX,
-                LVNI_SELECTED as isize,
-            );
-            (
-                new_index(old_top).unwrap_or_else(|| old_top.min(entries.len() - 1)),
-                usize::try_from(selected).ok().and_then(new_index),
-            )
+            self.remember_position();
+            self.position.resolve(&entries)
         } else {
             (0, None)
         };
@@ -247,7 +276,7 @@ impl MiniList {
         let updated = self.update_rows(&entries, rebuild);
         if !updated {
             SendMessageW(self.hwnd, LVM_DELETEALLITEMS, 0, 0);
-            self.entries.clear();
+            self.entries = Vec::new();
             drop(redraw);
             self.fit_columns();
             InvalidateRect(self.hwnd, null(), 1);
@@ -258,6 +287,7 @@ impl MiniList {
             .into());
         }
         self.entries = entries;
+        self.position = ListPosition::default();
         self.dirty = false;
         if rebuild {
             crate::list_layout::select_row(self.hwnd, selected);
@@ -265,29 +295,7 @@ impl MiniList {
         drop(redraw);
         self.fit_columns();
         if rebuild && !self.entries.is_empty() {
-            let mut bounds = RECT {
-                left: LVIR_BOUNDS as i32,
-                ..zeroed()
-            };
-            if SendMessageW(
-                self.hwnd,
-                LVM_GETITEMRECT,
-                0,
-                &mut bounds as *mut RECT as isize,
-            ) != 0
-            {
-                let row_height = bounds.bottom - bounds.top;
-                let current_top = SendMessageW(self.hwnd, LVM_GETTOPINDEX, 0, 0).max(0);
-                let distance = (top as i64 - current_top as i64) * i64::from(row_height);
-                if row_height > 0 && distance != 0 {
-                    SendMessageW(
-                        self.hwnd,
-                        LVM_SCROLL,
-                        0,
-                        distance.clamp(i32::MIN as i64, i32::MAX as i64) as isize,
-                    );
-                }
-            }
+            crate::list_layout::restore_top_row(self.hwnd, top);
         }
         // 徽标映射由 App 单独维护，内容相同时仍允许重绘状态符号
         RedrawWindow(self.hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
@@ -307,7 +315,7 @@ impl MiniList {
                 if !crate::list_layout::insert_row(
                     self.hwnd,
                     index,
-                    entry.identity.0,
+                    entry.identity.hwnd,
                     entry.image,
                     &entry.title,
                     &mut text,
@@ -325,7 +333,7 @@ impl MiniList {
                     let item = LVITEMW {
                         mask: LVIF_PARAM | LVIF_IMAGE,
                         iItem: index as i32,
-                        lParam: entry.identity.0 as isize,
+                        lParam: entry.identity.hwnd as isize,
                         iImage: entry.image,
                         ..zeroed()
                     };
@@ -373,6 +381,37 @@ impl MiniList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_and_selection_follow_the_same_registration_after_reordering() {
+        let entry = |hwnd: usize, token: usize| {
+            let window = WindowInfo {
+                hwnd: hwnd as HWND,
+                title: "Example".into(),
+                process_id: 7,
+                thread_id: 8,
+            };
+            Entry {
+                identity: window.identity(),
+                token,
+                title: window.title,
+                transparency: 0,
+                image: 0,
+            }
+        };
+        let position = ListPosition {
+            top: 2,
+            first: Some(entry(1, 10).key()),
+            selected: Some(entry(2, 20).key()),
+        };
+        assert_eq!(
+            position.resolve(&[entry(1, 10), entry(2, 20)]),
+            (0, Some(1))
+        );
+        assert_eq!(position.resolve(&[entry(2, 21), entry(1, 10)]), (1, None));
+        assert_eq!(position.resolve(&[entry(2, 20)]), (0, Some(0)));
+        assert_eq!(position.resolve(&[]), (0, None));
+    }
 
     #[test]
     fn widening_rows_preserves_name_width_and_shows_whole_percentages() {

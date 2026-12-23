@@ -671,11 +671,6 @@ fn checkbox_metrics(dpi: u32, right_aligned: bool) -> (i32, i32) {
     }
 }
 
-pub(crate) fn checkbox_text_offset(dpi: u32) -> i32 {
-    let (side, gap) = checkbox_metrics(dpi, false);
-    side + gap
-}
-
 // 复选框和提示图标共用单行文字的垂直居中方式，避免缩放后分别取整产生错位
 fn row_glyph(row: RECT, left: i32, side: i32) -> RECT {
     let top = row.top + (row.bottom - row.top - side) / 2;
@@ -988,10 +983,6 @@ unsafe fn input_content_rect(hwnd: HWND, mut rect: RECT) -> RECT {
     rect.top = top;
     rect.bottom = top + line_height;
     rect
-}
-
-pub unsafe fn update_hotkey_metrics(hwnd: HWND) {
-    update_input_metrics(hwnd);
 }
 
 pub unsafe fn update_input_metrics(hwnd: HWND) {

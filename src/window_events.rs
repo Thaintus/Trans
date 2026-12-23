@@ -26,11 +26,16 @@ const MONITORED_EVENTS: [u32; 7] = [
     EVENT_SYSTEM_MINIMIZESTART,
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Watch {
+    pub token: usize,
+    pub container: bool,
+    pub transparency: bool,
+    pub taskbar: bool,
+}
+
 struct Target {
-    token: usize,
-    maintain: bool,
-    container: bool,
+    watch: Watch,
     live: bool,
 }
 
@@ -39,12 +44,12 @@ struct PendingEvents {
     request_maintenance: bool,
     request_taskbar: bool,
     cancel_prior_checks: bool,
-    full_sync: bool,
+    refresh_list: bool,
 }
 
 impl PendingEvents {
-    fn record(&mut self, event: u32, maintain: bool) {
-        self.full_sync |= event != EVENT_OBJECT_LOCATIONCHANGE || !maintain;
+    fn record(&mut self, event: u32, watch: Watch) {
+        self.refresh_list |= event != EVENT_OBJECT_LOCATIONCHANGE;
         match event {
             EVENT_OBJECT_HIDE | EVENT_OBJECT_DESTROY | EVENT_SYSTEM_MINIMIZESTART => {
                 // 取消标记保留到消费阶段，随后显示也必须先终止旧批次
@@ -52,10 +57,9 @@ impl PendingEvents {
                 self.request_maintenance = false;
                 self.request_taskbar = false;
             }
-            EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND if maintain => {
-                self.request_maintenance = true;
-                self.request_taskbar |=
-                    matches!(event, EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND);
+            EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_SHOW | EVENT_SYSTEM_MINIMIZEEND => {
+                self.request_maintenance |= watch.container || watch.transparency;
+                self.request_taskbar |= watch.taskbar && event != EVENT_SYSTEM_FOREGROUND;
             }
             _ => {}
         }
@@ -78,14 +82,15 @@ thread_local! {
 struct PendingCheck {
     token: usize,
     batch_started: Instant,
-    next_check: Instant,
+    next_check: Option<Instant>,
     ends_at: Instant,
     request_taskbar: bool,
 }
 
 impl PendingCheck {
     fn deadline(&self) -> Instant {
-        self.next_check.min(self.ends_at)
+        self.next_check
+            .map_or(self.ends_at, |next| next.min(self.ends_at))
     }
 }
 
@@ -99,14 +104,15 @@ pub struct WindowEvents {
 #[derive(Default)]
 pub struct WindowEventUpdates {
     pub refresh_list: bool,
-    pub sync_containers: bool,
+    pub deferred_containers: bool,
     pub ready: Vec<(HWND, usize)>,
     pub taskbar: Vec<(HWND, usize)>,
 }
 
 impl WindowEventUpdates {
     fn finish_batch(&mut self, hwnd: usize, check: &PendingCheck) {
-        self.refresh_list = true;
+        // 重申任务栏隐藏不会改变列表内容，失效登记由调用方单独检查
+        self.refresh_list |= check.next_check.is_some();
         if check.request_taskbar {
             self.taskbar.push((hwnd as HWND, check.token));
         }
@@ -186,45 +192,45 @@ impl WindowEvents {
         Ok(())
     }
 
-    pub fn set_targets(&mut self, targets: impl IntoIterator<Item = (HWND, usize, bool, bool)>) {
+    pub fn set_targets(&mut self, targets: impl IntoIterator<Item = (HWND, Watch)>) {
         let mut has_container = false;
         // 迭代器会调用窗口 API，取到单个结果后再借用收件箱
-        for (hwnd, token, maintain, container) in targets {
+        for (hwnd, watch) in targets {
             if hwnd.is_null() {
                 continue;
             }
-            has_container |= container;
+            has_container |= watch.container;
             EVENTS.with_borrow_mut(|events| {
-                events.targets.insert(
-                    hwnd as usize,
-                    Target {
-                        token,
-                        maintain,
-                        container,
-                        live: true,
-                    },
-                );
+                events
+                    .targets
+                    .insert(hwnd as usize, Target { watch, live: true });
             });
         }
         EVENTS.with_borrow_mut(|events| {
             let targets = &mut events.targets;
             targets.retain(|_, target| std::mem::take(&mut target.live));
             self.checks.retain(|hwnd, check| {
-                targets.get(hwnd).is_some_and(|target| {
-                    target.token == check.token && target.maintain && !target.container
-                })
+                let Some(target) = targets.get(hwnd) else {
+                    return false;
+                };
+                let watch = target.watch;
+                if !watch.transparency {
+                    check.next_check = None;
+                }
+                check.request_taskbar &= watch.taskbar;
+                watch.token == check.token
+                    && !watch.container
+                    && (check.next_check.is_some() || check.request_taskbar)
             });
             events.pending.retain(|(hwnd, token), pending| {
                 let Some(target) = targets.get(hwnd) else {
                     return false;
                 };
-                if target.token != *token {
+                if target.watch.token != *token {
                     return false;
                 }
-                if !target.maintain {
-                    pending.request_maintenance = false;
-                    pending.request_taskbar = false;
-                }
+                pending.request_maintenance &= target.watch.container || target.watch.transparency;
+                pending.request_taskbar &= target.watch.taskbar;
                 true
             });
             if targets.is_empty() {
@@ -261,29 +267,28 @@ impl WindowEvents {
         let mut updates = WindowEventUpdates::default();
         EVENTS.with_borrow_mut(|events| {
             events.notification_posted = false;
-            updates.refresh_list = !events.pending.is_empty();
-            updates.sync_containers = updates.refresh_list
-                && (defer_moves || events.pending.values().any(|event| event.full_sync));
             // 仅处理内存中的事件，复用队列容量，释放借用后再调用窗口 API
             for ((hwnd, token), pending) in events.pending.drain() {
                 let target = events
                     .targets
                     .get(&hwnd)
+                    .map(|target| target.watch)
                     .filter(|target| target.token == token);
                 let Some(target) = target else {
                     self.checks.remove(&hwnd);
                     continue;
                 };
-                if pending.cancel_prior_checks {
+                if pending.cancel_prior_checks || target.container {
                     self.checks.remove(&hwnd);
                 }
-                if !target.maintain {
-                    continue;
-                }
+                updates.refresh_list |= pending.refresh_list;
                 if target.container {
-                    // 仅位置变化时只同步发生移动的宿主，选窗期间仍合并到结束时处理
-                    self.checks.remove(&hwnd);
-                    if !updates.sync_containers || pending.request_maintenance {
+                    // 每个目标只同步一次，重新显示宿主后再处理任务栏
+                    if defer_moves {
+                        updates.deferred_containers = true;
+                        updates.refresh_list = true;
+                    }
+                    if !defer_moves || pending.request_maintenance {
                         updates.ready.push((hwnd as HWND, token));
                     }
                     if pending.request_taskbar {
@@ -291,7 +296,7 @@ impl WindowEvents {
                     }
                     continue;
                 }
-                if !pending.request_maintenance {
+                if !pending.request_maintenance && !pending.request_taskbar {
                     continue;
                 }
                 // 结算旧批次的任务栏维护，透明度由新批次的即时检查一并处理
@@ -306,11 +311,12 @@ impl WindowEvents {
                         }
                     }
                 }
-                // 每个新活动立即检查，后续短时补检可延长但整批不超过一秒
+                // 只有透明度需要连续补检，单独隐藏任务栏时直接等到批次结束
+                let next_check = target.transparency.then_some(now);
                 self.checks
                     .entry(hwnd)
                     .and_modify(|check| {
-                        check.next_check = now;
+                        check.next_check = next_check;
                         check.ends_at = (now + Duration::from_millis(ACTIVITY_SETTLE_MS)).min(
                             check.batch_started + Duration::from_millis(MAX_BATCH_DURATION_MS),
                         );
@@ -319,7 +325,7 @@ impl WindowEvents {
                     .or_insert(PendingCheck {
                         token,
                         batch_started: now,
-                        next_check: now,
+                        next_check,
                         ends_at: now + Duration::from_millis(ACTIVITY_SETTLE_MS),
                         request_taskbar: pending.request_taskbar,
                     });
@@ -331,13 +337,15 @@ impl WindowEvents {
             if check.deadline() > now {
                 return true;
             }
-            updates.ready.push((*hwnd as HWND, check.token));
+            if check.next_check.is_some() {
+                updates.ready.push((*hwnd as HWND, check.token));
+            }
             if check.ends_at <= now {
                 updates.finish_batch(*hwnd, check);
                 return false;
             }
             // 从本次消费时间安排下一次检查，消息阻塞后不补跑漏掉的检查
-            check.next_check = now + Duration::from_millis(CHECK_INTERVAL_MS);
+            check.next_check = Some(now + Duration::from_millis(CHECK_INTERVAL_MS));
             true
         });
         updates
@@ -372,64 +380,143 @@ impl Drop for WindowEvents {
     }
 }
 
-#[test]
-fn replacing_window_token_discards_old_events_and_scheduled_checks() {
-    let hwnd = 17 as HWND;
-    let mut monitor = WindowEvents {
-        hooks: Vec::new(),
-        location_hook: None,
-        checks: HashMap::new(),
-        _registration_thread: PhantomData,
-    };
-    let record = |token, event| {
-        EVENTS.with(|events| {
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn monitor() -> WindowEvents {
+        WindowEvents {
+            hooks: Vec::new(),
+            location_hook: None,
+            checks: HashMap::new(),
+            _registration_thread: PhantomData,
+        }
+    }
+
+    fn record(hwnd: HWND, token: usize, event: u32) {
+        EVENTS.with_borrow_mut(|events| {
+            let watch = events.targets[&(hwnd as usize)].watch;
+            assert_eq!(watch.token, token);
             events
-                .borrow_mut()
                 .pending
                 .entry((hwnd as usize, token))
                 .or_default()
-                .record(event, true);
+                .record(event, watch);
         });
-    };
-    monitor.set_targets([(hwnd, 1, true, false)]);
-    record(1, EVENT_OBJECT_SHOW);
-    assert_eq!(monitor.take_ready(false).ready, [(hwnd, 1)]);
-    assert!(monitor.next_delay_ms().is_some());
-    monitor.checks.get_mut(&(hwnd as usize)).unwrap().ends_at = Instant::now();
-    record(1, EVENT_OBJECT_SHOW);
-    let renewed = monitor.take_ready(false);
-    assert_eq!(renewed.ready, [(hwnd, 1)]);
-    assert_eq!(renewed.taskbar, [(hwnd, 1)]);
-    assert!(monitor.next_delay_ms().is_some());
-    record(1, EVENT_OBJECT_SHOW);
-    monitor.set_targets([(hwnd, 2, true, true)]);
-    assert!(monitor.next_delay_ms().is_none());
-    let stale = monitor.take_ready(false);
-    assert!(!stale.sync_containers);
-    assert!(stale.ready.is_empty() && stale.taskbar.is_empty());
-    record(2, EVENT_OBJECT_SHOW);
-    let current = monitor.take_ready(false);
-    assert_eq!(current.ready, [(hwnd, 2)]);
-    assert_eq!(current.taskbar, [(hwnd, 2)]);
-    assert!(monitor.next_delay_ms().is_none());
-    assert!(!monitor.take_ready(false).sync_containers);
-    record(2, EVENT_OBJECT_LOCATIONCHANGE);
-    let moved = monitor.take_ready(false);
-    assert!(moved.refresh_list && !moved.sync_containers);
-    assert_eq!(moved.ready, [(hwnd, 2)]);
-    assert!(moved.taskbar.is_empty() && monitor.next_delay_ms().is_none());
-    record(2, EVENT_OBJECT_LOCATIONCHANGE);
-    let deferred = monitor.take_ready(true);
-    assert!(deferred.sync_containers && deferred.ready.is_empty());
-    record(2, EVENT_OBJECT_LOCATIONCHANGE);
-    record(2, EVENT_OBJECT_HIDE);
-    let hidden = monitor.take_ready(false);
-    assert!(hidden.sync_containers && hidden.ready.is_empty());
-    assert!(EVENTS.with_borrow(|events| events.pending.capacity() > 0));
-    monitor.set_targets([]);
-    assert_eq!(EVENTS.with_borrow(|events| events.pending.capacity()), 0);
-    assert_eq!(monitor.checks.capacity(), 0);
-    assert_eq!(EVENTS.with_borrow(|events| events.targets.capacity()), 0);
+    }
+
+    #[test]
+    fn replacing_window_token_discards_old_events_and_scheduled_checks() {
+        let hwnd = 17 as HWND;
+        let mut monitor = monitor();
+        let tracked = Watch {
+            token: 1,
+            transparency: true,
+            taskbar: true,
+            ..Watch::default()
+        };
+        monitor.set_targets([(hwnd, tracked)]);
+        record(hwnd, 1, EVENT_OBJECT_SHOW);
+        assert_eq!(monitor.take_ready(false).ready, [(hwnd, 1)]);
+        assert!(monitor.next_delay_ms().is_some());
+        monitor.checks.get_mut(&(hwnd as usize)).unwrap().ends_at = Instant::now();
+        record(hwnd, 1, EVENT_OBJECT_SHOW);
+        let renewed = monitor.take_ready(false);
+        assert_eq!(renewed.ready, [(hwnd, 1)]);
+        assert_eq!(renewed.taskbar, [(hwnd, 1)]);
+        assert!(monitor.next_delay_ms().is_some());
+        record(hwnd, 1, EVENT_OBJECT_SHOW);
+        monitor.set_targets([(
+            hwnd,
+            Watch {
+                token: 2,
+                container: true,
+                taskbar: true,
+                ..Watch::default()
+            },
+        )]);
+        assert!(monitor.next_delay_ms().is_none());
+        let stale = monitor.take_ready(false);
+        assert!(!stale.refresh_list && !stale.deferred_containers);
+        assert!(stale.ready.is_empty() && stale.taskbar.is_empty());
+        record(hwnd, 2, EVENT_OBJECT_SHOW);
+        record(hwnd, 2, EVENT_OBJECT_LOCATIONCHANGE);
+        let current = monitor.take_ready(false);
+        assert!(current.refresh_list && !current.deferred_containers);
+        assert_eq!(current.ready, [(hwnd, 2)]);
+        assert_eq!(current.taskbar, [(hwnd, 2)]);
+        assert!(monitor.next_delay_ms().is_none());
+        assert!(!monitor.take_ready(false).refresh_list);
+        record(hwnd, 2, EVENT_OBJECT_LOCATIONCHANGE);
+        let moved = monitor.take_ready(false);
+        assert!(!moved.refresh_list && !moved.deferred_containers);
+        assert_eq!(moved.ready, [(hwnd, 2)]);
+        assert!(moved.taskbar.is_empty() && monitor.next_delay_ms().is_none());
+        record(hwnd, 2, EVENT_OBJECT_LOCATIONCHANGE);
+        let deferred = monitor.take_ready(true);
+        assert!(deferred.refresh_list && deferred.deferred_containers && deferred.ready.is_empty());
+        record(hwnd, 2, EVENT_OBJECT_LOCATIONCHANGE);
+        record(hwnd, 2, EVENT_OBJECT_HIDE);
+        let hidden = monitor.take_ready(false);
+        assert!(hidden.refresh_list && !hidden.deferred_containers);
+        assert_eq!(hidden.ready, [(hwnd, 2)]);
+        assert!(hidden.taskbar.is_empty());
+    }
+
+    #[test]
+    fn taskbar_only_waits_for_settling_and_cancels_on_hide_or_disable() {
+        let hwnd = 18 as HWND;
+        let mut monitor = monitor();
+        let taskbar = Watch {
+            token: 3,
+            taskbar: true,
+            ..Watch::default()
+        };
+        monitor.set_targets([(hwnd, taskbar)]);
+        record(hwnd, 3, EVENT_SYSTEM_FOREGROUND);
+        assert!(monitor.take_ready(false).ready.is_empty());
+        assert!(monitor.next_delay_ms().is_none());
+        record(hwnd, 3, EVENT_OBJECT_SHOW);
+        let shown = monitor.take_ready(false);
+        assert!(shown.ready.is_empty() && shown.taskbar.is_empty());
+        let batch = monitor.checks.get_mut(&(hwnd as usize)).unwrap();
+        assert_eq!(batch.next_check, None);
+        assert_eq!(batch.deadline(), batch.ends_at);
+        batch.ends_at = Instant::now();
+        let settled = monitor.take_ready(false);
+        assert!(settled.ready.is_empty() && !settled.refresh_list);
+        assert_eq!(settled.taskbar, [(hwnd, 3)]);
+        assert!(monitor.next_delay_ms().is_none());
+        record(hwnd, 3, EVENT_SYSTEM_MINIMIZEEND);
+        monitor.take_ready(false);
+        record(hwnd, 3, EVENT_OBJECT_HIDE);
+        assert!(monitor.take_ready(false).taskbar.is_empty());
+        assert!(monitor.next_delay_ms().is_none());
+        monitor.set_targets([(
+            hwnd,
+            Watch {
+                transparency: true,
+                ..taskbar
+            },
+        )]);
+        record(hwnd, 3, EVENT_OBJECT_SHOW);
+        assert_eq!(monitor.take_ready(false).ready, [(hwnd, 3)]);
+        monitor.set_targets([(hwnd, taskbar)]);
+        assert!(monitor.checks[&(hwnd as usize)].next_check.is_none());
+        monitor.set_targets([(
+            hwnd,
+            Watch {
+                taskbar: false,
+                ..taskbar
+            },
+        )]);
+        assert!(monitor.next_delay_ms().is_none());
+        assert!(EVENTS.with_borrow(|events| events.pending.capacity() > 0));
+        monitor.set_targets([]);
+        assert_eq!(EVENTS.with_borrow(|events| events.pending.capacity()), 0);
+        assert_eq!(monitor.checks.capacity(), 0);
+        assert_eq!(EVENTS.with_borrow(|events| events.targets.capacity()), 0);
+    }
 }
 
 unsafe extern "system" fn window_event(
@@ -451,7 +538,7 @@ unsafe extern "system" fn window_event(
         if events.sink == 0 {
             return None;
         }
-        let target = *events.targets.get(&(hwnd as usize))?;
+        let target = events.targets.get(&(hwnd as usize))?.watch;
         // 只有容器需要跟随目标的尺寸和最大化变化，普通窗口移动不触发同步
         if event == EVENT_OBJECT_LOCATIONCHANGE && !target.container {
             return None;
@@ -460,7 +547,7 @@ unsafe extern "system" fn window_event(
             .pending
             .entry((hwnd as usize, target.token))
             .or_default()
-            .record(event, target.maintain);
+            .record(event, target);
         if events.notification_posted {
             return None;
         }

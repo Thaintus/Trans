@@ -1,18 +1,17 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::fmt::Write;
 use std::rc::Rc;
 
 use crate::localization::tr;
-use crate::window_control::{ChangedWindowInfo, WindowInfo};
+use crate::window_control::{WindowIdentity, WindowInfo};
 
 // 原标题和 PID 参与搜索，每个空白分词都必须匹配其中一项
 pub fn filter_windows<'a>(
     windows: &'a [WindowInfo],
-    tracked: &[ChangedWindowInfo],
+    tracked: impl Fn(WindowIdentity) -> bool + 'a,
     query: &str,
     self_process_id: u32,
 ) -> impl Iterator<Item = &'a WindowInfo> + 'a {
-    let tracked: HashSet<_> = tracked.iter().map(|row| row.window.identity()).collect();
     let terms: Vec<_> = query
         .split_whitespace()
         .map(|term| {
@@ -22,10 +21,11 @@ pub fn filter_windows<'a>(
             )
         })
         .collect();
+    let mut pid = String::new();
     windows
         .iter()
         .filter(move |window| window.process_id != self_process_id)
-        .filter(move |window| !tracked.contains(&window.identity()))
+        .filter(move |window| !tracked(window.identity()))
         .filter(move |window| {
             if terms.is_empty() {
                 return true;
@@ -36,14 +36,18 @@ pub fn filter_windows<'a>(
             } else {
                 Cow::Owned(window.title.to_lowercase())
             };
-            let mut pid = None;
+            pid.clear();
             terms.iter().all(|(term, numeric)| {
-                fuzzy_match(&title, term)
-                    || (*numeric
-                        && fuzzy_match(
-                            pid.get_or_insert_with(|| window.process_id.to_string()),
-                            term,
-                        ))
+                if fuzzy_match(&title, term) {
+                    return true;
+                }
+                if !*numeric {
+                    return false;
+                }
+                if pid.is_empty() {
+                    let _ = write!(pid, "{}", window.process_id);
+                }
+                fuzzy_match(&pid, term)
             })
         })
 }
@@ -102,23 +106,22 @@ fn search_hides_renamed_tracked_windows_and_keeps_reused_handles() {
         thread_id: 8,
         ..renamed.clone()
     };
-    let tracked = ChangedWindowInfo {
-        window: original,
-        token: 1,
-        transparency: 0,
-        taskbar_hidden: false,
-        container_mode: false,
-        topmost: false,
-    };
+    let tracked = |identity| identity == original.identity();
     let windows = [renamed, reused];
-    let tracked = [tracked];
     for query in ["文W 42", "new i\u{307}", "İ", "4 2", ""] {
-        let mut matches = filter_windows(&windows, &tracked, query, 0);
+        let mut matches = filter_windows(&windows, tracked, query, 0);
         assert!(
             std::ptr::eq(matches.next().unwrap(), &windows[1]),
             "{query}"
         );
         assert!(matches.next().is_none(), "{query}");
     }
-    assert!(filter_windows(&windows, &tracked, "24", 0).next().is_none());
+    assert!(filter_windows(&windows, tracked, "24", 0).next().is_none());
+    assert!(filter_windows(&windows, tracked, "", 42).next().is_none());
+    let mut other = windows[1].clone();
+    other.process_id = 105;
+    let choices = [windows[1].clone(), other];
+    let mut matches = filter_windows(&choices, tracked, "1 5", 0);
+    assert_eq!(matches.next().map(|window| window.process_id), Some(105));
+    assert!(matches.next().is_none());
 }

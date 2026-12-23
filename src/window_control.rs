@@ -19,15 +19,41 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, RemovePropW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, ShowWindowAsync,
     GA_ROOT, GWL_EXSTYLE, GW_OWNER, LWA_ALPHA, SW_RESTORE, SW_SHOW, WS_EX_APPWINDOW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 
 use crate::localization::tr;
 use crate::taskbar::TaskbarList;
 use crate::window_container::WindowContainer;
+use crate::window_events::Watch;
 use crate::window_topmost;
 
 static NEXT_ID: AtomicUsize = AtomicUsize::new(1);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) struct WindowIdentity {
+    pub hwnd: HWND,
+    process_id: u32,
+    thread_id: u32,
+}
+
+impl WindowIdentity {
+    pub fn matches(self) -> bool {
+        let mut process_id = 0;
+        unsafe {
+            !self.hwnd.is_null()
+                && self.thread_id != 0
+                && self.process_id != 0
+                && IsWindow(self.hwnd) != 0
+                && GetWindowThreadProcessId(self.hwnd, &mut process_id) == self.thread_id
+                && process_id == self.process_id
+        }
+    }
+
+    pub fn matches_external(self) -> bool {
+        self.process_id != unsafe { GetCurrentProcessId() } && self.matches()
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct WindowInfo {
@@ -39,8 +65,12 @@ pub struct WindowInfo {
 }
 
 impl WindowInfo {
-    pub(crate) fn identity(&self) -> (HWND, u32, u32) {
-        (self.hwnd, self.process_id, self.thread_id)
+    pub(crate) fn identity(&self) -> WindowIdentity {
+        WindowIdentity {
+            hwnd: self.hwnd,
+            process_id: self.process_id,
+            thread_id: self.thread_id,
+        }
     }
 }
 
@@ -105,7 +135,7 @@ struct ChangedWindow {
     last_transparency: u8,
     transparency_modified: bool,
     desired_transparency: Option<u8>,
-    maintenance_errors: HashSet<String>,
+    maintenance_errors: Vec<String>,
     maintenance_failures: u8,
     next_maintenance_retry: Option<Instant>,
     taskbar_hidden: bool,
@@ -122,7 +152,10 @@ impl ChangedWindow {
     }
 
     fn clear_maintenance_failures(&mut self) {
-        self.maintenance_errors.clear();
+        if self.maintenance_failures == 0 {
+            return;
+        }
+        self.maintenance_errors = Vec::new();
         self.maintenance_failures = 0;
         self.next_maintenance_retry = None;
     }
@@ -305,7 +338,7 @@ impl WindowController {
             last_transparency: 0,
             transparency_modified: false,
             desired_transparency: None,
-            maintenance_errors: HashSet::new(),
+            maintenance_errors: Vec::new(),
             maintenance_failures: 0,
             next_maintenance_retry: None,
             taskbar_hidden: false,
@@ -600,7 +633,7 @@ impl WindowController {
         let result = if self
             .changed
             .get(&key)
-            .is_some_and(|tracked| !identity_matches(&tracked.window))
+            .is_some_and(|tracked| !tracked.window.identity().matches())
         {
             match self.detach_container(key, &[]) {
                 Ok(true) => {
@@ -688,21 +721,24 @@ impl WindowController {
             .map_or(Ok(tracked.window.hwnd), WindowContainer::hwnd)
     }
 
-    pub fn event_targets(&self) -> impl Iterator<Item = (HWND, usize, bool, bool)> + '_ {
+    pub fn event_targets(&self) -> impl Iterator<Item = (HWND, Watch)> + '_ {
         self.changed.iter().filter_map(move |(key, tracked)| {
             let container = self.containers.contains_key(key);
             if !container && !self.owns(tracked) {
                 return None;
             }
-            let maintain = !self.container_restores.contains(key)
-                && (container
-                    || tracked.desired_transparency.is_some()
-                    || (tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled));
-            Some((tracked.window.hwnd, tracked.token, maintain, container))
+            let active = !self.container_restores.contains(key);
+            let watch = Watch {
+                token: tracked.token,
+                container,
+                transparency: active && !container && tracked.desired_transparency.is_some(),
+                taskbar: active && tracked.taskbar_hidden && tracked.taskbar_maintenance_enabled,
+            };
+            Some((tracked.window.hwnd, watch))
         })
     }
 
-    pub fn maintain_transparency(&mut self, hwnd: HWND, token: usize) -> Vec<String> {
+    pub fn maintain_window(&mut self, hwnd: HWND, token: usize) -> Vec<String> {
         let key = hwnd as usize;
         // 容器模式只维护宿主生命周期，不再向原窗口补写透明度
         if self.containers.contains_key(&key) {
@@ -1155,32 +1191,34 @@ impl WindowController {
             let tracked = &self.changed[&key];
             let container = self.containers.get(&key);
             row.container_mode = container.is_some();
-            if !self.owns(tracked) && !row.container_mode {
+            if !row.container_mode && !self.owns(tracked) {
                 self.forget_stale(key);
                 return false;
             }
             let title = read_title_change(&row.window);
-            let observed = if let Some(container) = container {
-                Ok(container.transparency())
-            } else {
-                validate_target(&row.window)
-                    .and_then(|_| snapshot(row.window.hwnd))
-                    .map(snapshot_transparency)
-            };
-            row.topmost = self.observed_topmost(tracked).unwrap_or(false);
-            if !self.owns(tracked) && !row.container_mode {
+            if let Some(container) = container {
+                row.topmost = self.observed_topmost(tracked).unwrap_or(false);
+                row.transparency = container.transparency();
+            } else if let Ok(style) = extended_style(row.window.hwnd) {
+                // 列表只读快照共用一次样式读取，实际写入仍重新验证窗口和样式
+                row.topmost = style & WS_EX_TOPMOST as isize != 0;
+                if validate_target(&row.window).is_ok() {
+                    if let Ok(current) = snapshot_for_style(row.window.hwnd, style) {
+                        row.transparency = snapshot_transparency(current);
+                    }
+                }
+            }
+            if !row.container_mode && !self.owns(tracked) {
                 self.forget_stale(key);
                 return false;
             }
-            let percent = observed.unwrap_or(row.transparency);
-            if title.is_some() || percent != row.transparency {
+            if title.is_some() || tracked.last_transparency != row.transparency {
                 let current = self.changed.get_mut(&key).expect("已登记窗口");
                 if let Some(title) = title {
                     current.window.title = Rc::clone(&title);
                     row.window.title = title;
                 }
-                current.last_transparency = percent;
-                row.transparency = percent;
+                current.last_transparency = row.transparency;
             }
             true
         });
@@ -1200,10 +1238,21 @@ impl WindowController {
         self.changed.is_empty()
     }
 
+    pub fn len(&self) -> usize {
+        self.changed.len()
+    }
+
     pub fn has_changed_windows(&self) -> bool {
         self.changed
             .iter()
             .any(|(key, tracked)| self.owns(tracked) || self.containers.contains_key(key))
+    }
+
+    // 搜索只排除当前登记的身份，实际选中时仍重新核验窗口和所有权标记
+    pub fn contains_identity(&self, identity: WindowIdentity) -> bool {
+        self.changed
+            .get(&(identity.hwnd as usize))
+            .is_some_and(|tracked| tracked.window.identity() == identity)
     }
 
     pub fn is_changed(&self, window: &WindowInfo) -> bool {
@@ -1324,14 +1373,14 @@ impl WindowController {
     }
 
     fn owns(&self, tracked: &ChangedWindow) -> bool {
-        identity_matches(&tracked.window)
+        tracked.window.identity().matches()
             && unsafe {
                 GetPropW(tracked.window.hwnd, self.property_name.as_ptr()) as usize == tracked.token
             }
     }
 
     fn owns_selection(&self, selection: &SelectedWindow) -> bool {
-        identity_matches(&selection.window)
+        selection.window.identity().matches()
             && unsafe {
                 GetPropW(selection.window.hwnd, self.selection_property_name.as_ptr()) as usize
                     == selection.token
@@ -1386,11 +1435,12 @@ impl WindowController {
                     _ => 30,
                 };
                 current.next_maintenance_retry = Some(Instant::now() + Duration::from_secs(delay));
-                if current.maintenance_errors.insert(error.clone()) {
+                if !current.maintenance_errors.contains(&error) {
                     failures.push(format!(
                         "PID {} / HWND 0x{:X}：{error}",
                         tracked.window.process_id, tracked.window.hwnd as usize
                     ));
+                    current.maintenance_errors.push(error);
                 }
             }
         }
@@ -1516,6 +1566,22 @@ unsafe extern "system" fn collect_window(hwnd: HWND, parameter: LPARAM) -> i32 {
 }
 
 pub fn describe_window(hwnd: HWND) -> Option<WindowInfo> {
+    let mut buffer = [0u16; 1024];
+    let (identity, title) = window_candidate(hwnd, &mut buffer)?;
+    Some(WindowInfo {
+        hwnd,
+        title: String::from_utf16_lossy(title).into(),
+        process_id: identity.process_id,
+        thread_id: identity.thread_id,
+    })
+}
+
+// 准星预览只需要身份信息，保留与搜索候选相同的窗口和标题筛选
+pub(crate) fn picker_target(hwnd: HWND) -> Option<WindowIdentity> {
+    window_candidate(hwnd, &mut [0u16; 1024]).map(|(identity, _)| identity)
+}
+
+fn window_candidate(hwnd: HWND, title: &mut [u16; 1024]) -> Option<(WindowIdentity, &[u16])> {
     unsafe {
         if hwnd.is_null() || IsWindow(hwnd) == 0 || IsWindowVisible(hwnd) == 0 {
             return None;
@@ -1534,33 +1600,45 @@ pub fn describe_window(hwnd: HWND) -> Option<WindowInfo> {
         }
 
         // 外进程顶层窗口只读取系统保存的标题，不发送 WM_GETTEXT
-        let mut title = [0u16; 1024];
         let length = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-        if length <= 0 {
+        if length <= 0 || blank_title(&title[..length as usize]) {
             return None;
         }
-        let title = String::from_utf16_lossy(&title[..length as usize]);
-        if title.trim().is_empty() {
-            return None;
-        }
-        let window = WindowInfo {
+        let identity = WindowIdentity {
             hwnd,
-            title: title.into(),
             process_id,
             thread_id,
         };
-        if identity_matches(&window) {
-            Some(window)
-        } else {
-            None
-        }
+        identity
+            .matches()
+            .then_some((identity, &title[..length as usize]))
+    }
+}
+
+fn blank_title(title: &[u16]) -> bool {
+    char::decode_utf16(title.iter().copied()).all(|ch| ch.is_ok_and(char::is_whitespace))
+}
+
+#[test]
+fn picker_and_search_agree_on_blank_titles() {
+    for title in [
+        &[][..],
+        &[0x20, 9, 0x3000],
+        &[0x20, 0x4e2d],
+        &[0xd800],
+        &[0xd83d, 0xde00],
+    ] {
+        assert_eq!(
+            blank_title(title),
+            String::from_utf16_lossy(title).trim().is_empty()
+        );
     }
 }
 
 pub fn transparency_of(window: &WindowInfo) -> Result<u8, String> {
     validate_target(window)?;
     let current = snapshot(window.hwnd)?;
-    if !identity_matches(window) {
+    if !window.identity().matches() {
         return Err(tr(
             "目标窗口已关闭或发生变化，请刷新列表",
             "The target window has closed or changed; refresh the list",
@@ -1607,7 +1685,7 @@ fn is_visible_restored(hwnd: HWND) -> bool {
 }
 
 fn read_title_change(window: &WindowInfo) -> Option<Rc<str>> {
-    if !identity_matches(window) || window.process_id == unsafe { GetCurrentProcessId() } {
+    if !window.identity().matches_external() {
         return None;
     }
     let mut title = [0u16; 1024];
@@ -1617,7 +1695,7 @@ fn read_title_change(window: &WindowInfo) -> Option<Rc<str>> {
         if length == 0 && GetLastError() != 0 {
             return None;
         }
-        if !identity_matches(window) {
+        if !window.identity().matches() {
             return None;
         }
         changed_title(&window.title, &title[..length as usize])
@@ -1629,7 +1707,10 @@ pub(crate) fn window_is_topmost(hwnd: HWND) -> Result<bool, String> {
 }
 
 fn snapshot(hwnd: HWND) -> Result<Snapshot, String> {
-    let style = extended_style(hwnd)?;
+    snapshot_for_style(hwnd, extended_style(hwnd)?)
+}
+
+fn snapshot_for_style(hwnd: HWND, style: isize) -> Result<Snapshot, String> {
     let layered = style & WS_EX_LAYERED as isize != 0;
     let attributes = if layered {
         let mut attributes = LayeredAttributes {
@@ -1742,7 +1823,7 @@ fn validate_taskbar_candidate(window: &WindowInfo) -> Result<(), String> {
             return Err(tr("该窗口具有所属窗口，无法确定原任务栏状态，不能安全隐藏", "The window has an owner; its original taskbar state is unknown and cannot be safely hidden").into());
         }
     }
-    if !identity_matches(window) {
+    if !window.identity().matches() {
         return Err(tr(
             "目标窗口已关闭或发生变化，请刷新列表后重试",
             "The target window has closed or changed; refresh the list and try again",
@@ -1753,7 +1834,7 @@ fn validate_taskbar_candidate(window: &WindowInfo) -> Result<(), String> {
 }
 
 fn validate_target(window: &WindowInfo) -> Result<(), String> {
-    if !identity_matches(window) {
+    if !window.identity().matches() {
         return Err(tr(
             "目标窗口已关闭或发生变化，请刷新列表后重新选择",
             "The target window has closed or changed; refresh the list and select again",
@@ -1777,17 +1858,6 @@ fn validate_target(window: &WindowInfo) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn identity_matches(window: &WindowInfo) -> bool {
-    unsafe {
-        if window.hwnd.is_null() || IsWindow(window.hwnd) == 0 {
-            return false;
-        }
-        let mut process_id = 0;
-        let thread_id = GetWindowThreadProcessId(window.hwnd, &mut process_id);
-        thread_id != 0 && thread_id == window.thread_id && process_id == window.process_id
-    }
 }
 
 fn window_identity_gone(window: &WindowInfo) -> bool {

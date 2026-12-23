@@ -655,15 +655,6 @@ impl ContainerState {
         }
     }
 
-    unsafe fn target_exists(&self) -> bool {
-        if IsWindow(self.target.hwnd) == 0 {
-            return false;
-        }
-        let mut process_id = 0;
-        let thread_id = GetWindowThreadProcessId(self.target.hwnd, &mut process_id);
-        process_id == self.target.process_id && thread_id == self.target.thread_id
-    }
-
     unsafe fn target_identity_gone(&self) -> bool {
         if IsWindow(self.target.hwnd) == 0 {
             return true;
@@ -677,7 +668,7 @@ impl ContainerState {
     }
 
     unsafe fn validate(&self) -> Result<(), String> {
-        if !self.target_exists()
+        if !self.target.identity().matches()
             || GetPropW(self.target.hwnd, self.property.as_ptr()) as usize != self.token
         {
             return Err(tr(

@@ -3,10 +3,10 @@ use std::mem::zeroed;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::UI::Controls::{
-    ShowScrollBar, HDM_GETITEMCOUNT, LVIF_IMAGE, LVIF_INDENT, LVIF_PARAM, LVIF_TEXT, LVIS_FOCUSED,
-    LVIS_SELECTED, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETITEMSTATE, LVM_GETNEXTITEM,
-    LVM_INSERTITEMW, LVM_SCROLL, LVM_SETCOLUMNWIDTH, LVM_SETITEMSTATE, LVM_SETITEMTEXTW,
-    LVNI_FOCUSED, LVNI_SELECTED,
+    ShowScrollBar, HDM_GETITEMCOUNT, LVIF_IMAGE, LVIF_INDENT, LVIF_PARAM, LVIF_TEXT, LVIR_BOUNDS,
+    LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_GETCOLUMNWIDTH, LVM_GETHEADER, LVM_GETITEMRECT,
+    LVM_GETITEMSTATE, LVM_GETNEXTITEM, LVM_GETTOPINDEX, LVM_INSERTITEMW, LVM_SCROLL,
+    LVM_SETCOLUMNWIDTH, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVNI_FOCUSED, LVNI_SELECTED,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetScrollPos, GetWindowLongPtrW, GetWindowRect, SendMessageW, GWL_STYLE,
@@ -128,6 +128,30 @@ pub unsafe fn select_row(list: HWND, index: Option<usize>) {
             index,
             &item as *const LVITEMW as isize,
         );
+    }
+}
+
+// 重建后恢复首行，位置未变时不再测量行高或滚动
+pub unsafe fn restore_top_row(list: HWND, top: usize) {
+    let current = SendMessageW(list, LVM_GETTOPINDEX, 0, 0).max(0) as usize;
+    if current == top {
+        return;
+    }
+    let mut bounds = RECT {
+        left: LVIR_BOUNDS as i32,
+        ..zeroed()
+    };
+    if SendMessageW(list, LVM_GETITEMRECT, 0, &mut bounds as *mut RECT as isize) != 0 {
+        let height = bounds.bottom - bounds.top;
+        if height > 0 {
+            let distance = (top as i64 - current as i64) * i64::from(height);
+            SendMessageW(
+                list,
+                LVM_SCROLL,
+                0,
+                distance.clamp(i32::MIN as i64, i32::MAX as i64) as isize,
+            );
+        }
     }
 }
 

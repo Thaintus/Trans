@@ -21,7 +21,7 @@ pub const SCROLL_CHANGED: u32 = WM_APP + 4;
 const LAYOUT_NOTICE: u32 = WM_APP + 51;
 const CHILD_SUBCLASS: usize = 0x5452_5350;
 pub const HEADER_HEIGHT: i32 = 28;
-pub const GENERAL_ROWS: usize = 6;
+pub const MAX_GENERAL_ROWS: usize = 6;
 pub const OPTION_PITCH: i32 = 28;
 const HEADER_GAP: i32 = 6;
 const SECTION_GAP: i32 = 8;
@@ -47,15 +47,6 @@ impl Section {
     }
 }
 
-const SECTIONS: [Section; 4] = {
-    let general = Section::new(0, 64 + GENERAL_ROWS as i32 * OPTION_PITCH);
-    let shortcut = Section::new(general.bottom + SECTION_GAP, 56);
-    let presets = Section::new(shortcut.bottom + SECTION_GAP, 74);
-    let about = Section::new(presets.bottom + SECTION_GAP, 68);
-    [general, shortcut, presets, about]
-};
-const CONTENT_HEIGHT: i32 = SECTIONS[3].bottom + 4;
-
 struct ScrollGeometry {
     top: i32,
     bottom: i32,
@@ -68,6 +59,7 @@ struct PanelState {
     hwnd: Cell<HWND>,
     parent: HWND,
     dpi: Cell<u32>,
+    general_rows: Cell<usize>,
     bounds: Cell<Option<[i32; 4]>>,
     width: Cell<i32>,
     height: Cell<i32>,
@@ -82,8 +74,20 @@ struct PanelState {
 }
 
 impl PanelState {
+    fn sections(&self) -> [Section; 4] {
+        let general = Section::new(0, 64 + self.general_rows.get() as i32 * OPTION_PITCH);
+        let shortcut = Section::new(general.bottom + SECTION_GAP, 56);
+        let presets = Section::new(shortcut.bottom + SECTION_GAP, 74);
+        let about = Section::new(presets.bottom + SECTION_GAP, 68);
+        [general, shortcut, presets, about]
+    }
+
+    fn content_height(&self) -> i32 {
+        pixels(self.sections()[3].bottom + 4, self.dpi.get())
+    }
+
     fn max_offset(&self) -> i32 {
-        (pixels(CONTENT_HEIGHT, self.dpi.get()) - self.height.get()).max(0)
+        (self.content_height() - self.height.get()).max(0)
     }
 
     fn content_width(&self) -> i32 {
@@ -106,7 +110,7 @@ impl PanelState {
         if track_height <= 0 {
             return None;
         }
-        let content = pixels(CONTENT_HEIGHT, self.dpi.get());
+        let content = self.content_height();
         let thumb_height = ((track_height as i64 * self.height.get() as i64 / content as i64)
             as i32)
             .max(pixels(32, self.dpi.get()))
@@ -350,7 +354,8 @@ impl PanelState {
         let dpi = self.dpi.get();
         let offset = self.applied_offset.get();
         let content_width = self.content_width();
-        for group in SECTIONS {
+        let sections = self.sections();
+        for group in sections {
             let header = pixels(group.header, dpi) - offset;
             let top = pixels(group.top, dpi) - offset;
             let bottom = pixels(group.bottom, dpi) - offset;
@@ -389,7 +394,7 @@ impl PanelState {
                 Some((ui_theme::BORDER, 1)),
             );
         }
-        let divider = pixels(SECTIONS[0].top + 50, dpi) - offset;
+        let divider = pixels(sections[0].top + 50, dpi) - offset;
         if rect.top <= divider && divider < rect.bottom && rect.left < content_width {
             let inset = pixels(12, dpi);
             SetDCBrushColor(dc, ui_theme::BORDER);
@@ -456,6 +461,7 @@ impl SettingsPanel {
             hwnd: Cell::new(null_mut()),
             parent,
             dpi: Cell::new(GetDpiForWindow(parent).max(96)),
+            general_rows: Cell::new(MAX_GENERAL_ROWS),
             bounds: Cell::new(None),
             width: Cell::new(0),
             height: Cell::new(0),
@@ -502,13 +508,14 @@ impl SettingsPanel {
         self.state.hwnd.get()
     }
 
-    pub unsafe fn set_bounds(&self, bounds: [i32; 4], dpi: u32) -> bool {
+    pub unsafe fn set_bounds(&self, bounds: [i32; 4], dpi: u32, general_rows: usize) -> bool {
         let hwnd = self.hwnd();
         if hwnd.is_null() || IsWindow(hwnd) == 0 {
             return false;
         }
         let dpi_changed = self.state.set_dpi(dpi);
-        if dpi_changed {
+        let rows_changed = self.state.general_rows.replace(general_rows) != general_rows;
+        if dpi_changed || rows_changed {
             self.state.end_drag();
         }
         let positioned = if self.state.bounds.get() == Some(bounds) {
@@ -541,7 +548,7 @@ impl SettingsPanel {
     }
 
     pub fn sections(&self) -> [Section; 4] {
-        SECTIONS
+        self.state.sections()
     }
 
     pub fn scroll_offset(&self) -> i32 {
@@ -763,6 +770,7 @@ mod tests {
                 hwnd: Cell::new(null_mut()),
                 parent: null_mut(),
                 dpi: Cell::new(96),
+                general_rows: Cell::new(MAX_GENERAL_ROWS),
                 bounds: Cell::new(None),
                 width: Cell::new(320),
                 height: Cell::new(200),
@@ -777,6 +785,29 @@ mod tests {
             }),
             _thread: PhantomData,
         }
+    }
+
+    #[test]
+    fn collapsing_a_row_moves_following_sections_and_reclaims_the_scroll_gutter() {
+        let panel = panel();
+        let expanded = panel.sections();
+        let height = panel.state.content_height();
+        panel.state.height.set(height - OPTION_PITCH);
+        assert_eq!(panel.state.max_offset(), OPTION_PITCH);
+        assert!(panel.state.scroll_geometry().is_some());
+        let width = panel.state.content_width();
+
+        panel.state.general_rows.set(MAX_GENERAL_ROWS - 1);
+        let collapsed = panel.sections();
+        assert_eq!(collapsed[0].top, expanded[0].top);
+        assert_eq!(collapsed[0].bottom, expanded[0].bottom - OPTION_PITCH);
+        for (before, after) in expanded.iter().zip(&collapsed).skip(1) {
+            assert_eq!(after.header, before.header - OPTION_PITCH);
+            assert_eq!(after.bottom, before.bottom - OPTION_PITCH);
+        }
+        assert_eq!(panel.state.max_offset(), 0);
+        assert!(panel.state.scroll_geometry().is_none());
+        assert_eq!(panel.state.content_width(), width + SCROLL_GUTTER);
     }
 
     #[test]
@@ -813,7 +844,7 @@ mod tests {
         panel.commit_layout(300);
         assert!(panel.layout_is_current());
 
-        panel.state.height.set(CONTENT_HEIGHT);
+        panel.state.height.set(panel.state.content_height());
         panel
             .state
             .offset

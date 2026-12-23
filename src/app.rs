@@ -33,11 +33,13 @@ use crate::path_tooltip::PathTooltip;
 use crate::picker_overlay::PickerOverlay;
 use crate::presentation::{IconList, PrivacyNames};
 use crate::settings::{Settings, WindowGeometry, MAX_SELF_TRANSPARENCY};
-use crate::settings_panel::{SettingsPanel, GENERAL_ROWS, HEADER_HEIGHT, OPTION_PITCH};
+use crate::settings_panel::{SettingsPanel, HEADER_HEIGHT, MAX_GENERAL_ROWS, OPTION_PITCH};
 use crate::taskbar::TaskbarList;
 use crate::tray::{self, TrayIcon};
 use crate::ui_theme::{self, ButtonStyle, ACCENT, MUTED, TEXT};
-use crate::window_control::{self, same_window, ChangedWindowInfo, WindowController, WindowInfo};
+use crate::window_control::{
+    self, same_window, ChangedWindowInfo, WindowController, WindowIdentity, WindowInfo,
+};
 use crate::window_events::WindowEvents;
 use crate::window_redraw::{position_affects_surface, WindowRedraw};
 use crate::window_search::{display_title, filter_windows};
@@ -84,6 +86,7 @@ const EVENT_REDRAW: usize = 34;
 const EVENT_TOPMOST_SYNC: usize = 35;
 const EVENT_DISMISS_PATH: usize = 36;
 const EVENT_HIDE_FROM_TASKBAR: usize = 37;
+const EVENT_COPY_PATH: usize = 38;
 const HOTKEY_RESTORE: i32 = 1;
 const PLAIN_ESCAPE: Hotkey = Hotkey {
     modifiers: 0,
@@ -142,7 +145,7 @@ const ID_PROJECT_LINK: i32 = 165;
 const PROJECT_URL: &str = "https://github.com/Thaintus/Trans";
 const ID_PRESET_LABEL: i32 = 170;
 const ID_PRESET_INPUT: i32 = 180;
-const GENERAL_OPTIONS: [i32; GENERAL_ROWS] = [
+const GENERAL_OPTIONS: [i32; MAX_GENERAL_ROWS] = [
     ID_DEFAULT_CONTAINER,
     ID_CLOSE_TO_TRAY,
     ID_HIDE_FROM_TASKBAR,
@@ -202,7 +205,7 @@ thread_local! {
     static INTERACTION_VERSION: Cell<usize> = const { Cell::new(0) };
     static PICKER_VERSION: Cell<usize> = const { Cell::new(0) };
     static PICKER_CAPTURE: Cell<usize> = const { Cell::new(0) };
-    static PICK_FINISH: RefCell<Option<(Option<WindowInfo>, usize)>> = const { RefCell::new(None) };
+    static PICK_FINISH: Cell<Option<(WindowIdentity, usize)>> = const { Cell::new(None) };
     static SEARCH_VERSION: Cell<usize> = const { Cell::new(0) };
     static SEARCH_COMPOSING: Cell<bool> = const { Cell::new(false) };
     static SEARCH_COMPOSITION_VERSION: Cell<usize> = const { Cell::new(0) };
@@ -214,8 +217,8 @@ thread_local! {
     static LIST_COLUMN_WEIGHTS: Cell<[u32; 3]> = const { Cell::new([3, 1, 1]) };
     static LIST_COLUMN_REQUEST: Cell<Option<(usize, i32)>> = const { Cell::new(None) };
     static SEARCH_REQUEST: RefCell<Option<SearchRequest>> = const { RefCell::new(None) };
-    static WINDOW_OPTIONS: RefCell<Vec<(HWND, u32, u32)>> = const { RefCell::new(Vec::new()) };
-    static WINDOW_CHOICE: Cell<Option<(HWND, u32, u32)>> = const { Cell::new(None) };
+    static WINDOW_OPTIONS: RefCell<Vec<WindowIdentity>> = const { RefCell::new(Vec::new()) };
+    static WINDOW_CHOICE: Cell<Option<WindowIdentity>> = const { Cell::new(None) };
 }
 
 struct SearchRequest {
@@ -249,6 +252,7 @@ fn invalidate_window_search() {
 
 unsafe fn queue_window_search(hwnd: HWND, open: bool, refresh: bool, query: Option<String>) {
     let previous = SEARCH_REQUEST.with(|request| request.borrow_mut().take());
+    let refresh = refresh || previous.as_ref().is_some_and(|request| request.refresh);
     invalidate_window_search();
     SEARCH_REQUEST.with(|request| {
         *request.borrow_mut() = Some(SearchRequest {
@@ -1680,11 +1684,19 @@ pub fn run() -> Result<(), String> {
                     continue;
                 }
             }
+            // 空格键沿用原生按压反馈，仅在松开时按钮仍处于按下状态才复制
+            if message.message == WM_KEYUP
+                && message.wParam == VK_SPACE as usize
+                && message.hwnd == state.borrow().control(ID_AUTOSTART_INFO)
+                && SendMessageW(message.hwnd, BM_GETSTATE, 0, 0) as u32 & BST_PUSHED != 0
+            {
+                post(hwnd, EVENT_COPY_PATH, 0);
+            }
             if message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize {
                 let mut app = state.borrow_mut();
                 if app.settings_page && message.hwnd == app.control(ID_AUTOSTART_INFO) {
                     if message.lParam & (1 << 30) == 0 {
-                        post(hwnd, EVENT_COMMAND, ID_AUTOSTART_INFO as isize);
+                        post(hwnd, EVENT_COPY_PATH, 0);
                     }
                     continue;
                 }
@@ -1710,9 +1722,12 @@ pub fn run() -> Result<(), String> {
                         request
                             .borrow()
                             .as_ref()
-                            .is_some_and(|request| request.query.is_some())
+                            .is_some_and(|request| request.query.is_some() || request.refresh)
                     }) {
                         app.event(EVENT_WINDOW_SEARCH, search_version() as isize);
+                    }
+                    if app.windows.is_none() {
+                        app.refresh_window_options();
                     }
                     drop(app);
                     queue_window_choice(hwnd, combo, true);
@@ -2517,7 +2532,8 @@ impl App {
             self.report_error(&error);
         }
         self.layout();
-        self.refresh();
+        // 搜索候选在实际输入、展开或键盘聚焦时加载
+        self.refresh_changed_list(false);
         self.update_page_visibility();
         self.set_self_transparency(self.settings.self_transparency, false);
         self.update_enabled();
@@ -2663,10 +2679,6 @@ impl App {
             );
             ui_theme::update_combo_metrics(self.control(ID_WINDOWS), dpi);
             ui_theme::update_combo_metrics(self.control(ID_LANGUAGE), dpi);
-            ui_theme::update_hotkey_metrics(self.control(ID_HOTKEY_INPUT));
-            for index in 0..5 {
-                ui_theme::update_input_metrics(self.control(ID_PRESET_INPUT + index));
-            }
         }
         let value_font = self.fonts[if self.mini_mode { 0 } else { 1 }];
         let value_font = if value_font.is_null() {
@@ -2688,13 +2700,62 @@ impl App {
         if value_style != aligned_style {
             SetWindowLongPtrW(value, GWL_STYLE, aligned_style);
         }
-        if self.mini_mode {
-            self.layout_mini(rect, dpi);
-            if dpi_changed {
-                self.refresh_changed_list(false);
+        let positioned = if self.mini_mode {
+            self.layout_mini(rect, dpi)
+        } else if self.settings_page {
+            self.layout_settings(rect, dpi)
+        } else {
+            self.layout_main(rect, dpi)
+        };
+        if positioned {
+            self.layout_size = Some(size);
+        } else {
+            // 失败的批次可能已移动部分控件，下一次布局重新应用全部尺寸
+            self.layout_size = None;
+            for control in &mut self.controls {
+                control.bounds = None;
             }
-            return;
         }
+        if dpi_changed {
+            self.refresh_changed_list(false);
+        }
+        MAIN_REDRAW.with(WindowRedraw::request);
+    }
+
+    // 每批控件属于同一父窗口，缓存请求尺寸以兼容原生下拉框的展开高度
+    unsafe fn position_changed_controls(
+        &mut self,
+        bounds: impl IntoIterator<Item = (i32, [i32; 4])>,
+    ) -> bool {
+        let positions: Vec<_> = bounds
+            .into_iter()
+            .filter_map(|(id, bounds)| {
+                let control = self.controls.iter().find(|control| control.id == id)?;
+                (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
+            })
+            .collect();
+        if !position_controls(&positions) {
+            return false;
+        }
+        for (hwnd, bounds) in positions {
+            if let Some(control) = self
+                .controls
+                .iter_mut()
+                .find(|control| control.hwnd == hwnd)
+            {
+                let previous = control.bounds.replace(bounds);
+                if (control.id == ID_HOTKEY_INPUT
+                    || (ID_PRESET_INPUT..ID_PRESET_INPUT + 5).contains(&control.id))
+                    && previous.is_none_or(|old| old[2..] != bounds[2..])
+                {
+                    ui_theme::update_input_metrics(hwnd);
+                }
+            }
+        }
+        true
+    }
+
+    unsafe fn layout_main(&mut self, rect: RECT, dpi: u32) -> bool {
         let (content_left, content_right) = main_content_edges(rect, dpi);
         let content_width = content_right - content_left;
         let button_inset = pixel(1, dpi);
@@ -2705,28 +2766,18 @@ impl App {
         let refresh_left = button_right - refresh_width;
         let search_left = button_left + picker_width + pixel(8, dpi);
         let search_right = refresh_left - pixel(8, dpi);
-        SendMessageW(
-            self.control(ID_WINDOWS),
-            CB_SETDROPPEDWIDTH,
-            (search_right - search_left) as usize,
-            0,
-        );
-        let width = (rect.right * 96 / dpi as i32).max(MIN_WIDTH);
-        let height = (rect.bottom * 96 / dpi as i32).max(MIN_MAIN_BODY_HEIGHT);
-        let panel = self.settings_panel.as_ref().unwrap();
-        let panel_positioned = panel.set_bounds(
-            [
-                pixel(12, dpi),
-                pixel(52, dpi),
-                pixel(width - 24, dpi),
-                pixel(height - 96, dpi),
-            ],
-            dpi,
-        );
-        let body_width = panel.client_width() * 96 / dpi as i32;
-        let scroll_offset = panel.scroll_offset();
-        let english = self.settings.language == Language::English;
-        let about_value_left = if english { 66 } else { 48 };
+        // 仅高度变化时，搜索框宽度和水平滑条的端点都不变
+        let width_changed = self
+            .layout_size
+            .is_none_or(|(width, _, scale)| width != rect.right || scale != dpi);
+        if width_changed {
+            SendMessageW(
+                self.control(ID_WINDOWS),
+                CB_SETDROPPEDWIDTH,
+                (search_right - search_left) as usize,
+                0,
+            );
+        }
         // 名称显隐和置顶均使用相同尺寸的图标按钮
         let topmost_width = pixel(24, dpi);
         let name_toggle_width = pixel(24, dpi);
@@ -2736,8 +2787,7 @@ impl App {
         let value_left = content_right - value_width;
         let list_top = pixel(215, dpi) + 1;
         let list_bottom = rect.bottom - pixel(45, dpi) - 1;
-        let header_only =
-            !self.settings_page && rect.bottom <= minimum_client_height(self.hwnd, dpi);
+        let header_only = rect.bottom <= minimum_client_height(self.hwnd, dpi);
         let mut root_bounds = vec![
             (
                 ID_PICK,
@@ -2796,19 +2846,6 @@ impl App {
                 [content_left, pixel(100, dpi), content_width, pixel(32, dpi)],
             ),
             (
-                ID_SETTINGS_TITLE,
-                [
-                    content_left,
-                    pixel(8, dpi),
-                    refresh_left - pixel(8, dpi) - content_left,
-                    pixel(32, dpi),
-                ],
-            ),
-            (
-                ID_SETTINGS_BACK,
-                [refresh_left, pixel(8, dpi), refresh_width, pixel(32, dpi)],
-            ),
-            (
                 ID_CHANGED_TITLE,
                 [content_left, pixel(196, dpi), content_width, pixel(18, dpi)],
             ),
@@ -2844,6 +2881,62 @@ impl App {
                 ));
             }
         }
+        let positioned = self.position_changed_controls(
+            root_bounds.into_iter().chain(main_footer_bounds(rect, dpi)),
+        );
+        let aligned = positioned
+            && (!width_changed
+                || ui_theme::align_horizontal_trackbar(
+                    self.control(ID_SLIDER),
+                    content_left,
+                    content_right,
+                ));
+        fit_list_columns(self.control(ID_CHANGED_LIST));
+        aligned
+    }
+
+    unsafe fn layout_settings(&mut self, rect: RECT, dpi: u32) -> bool {
+        let (content_left, content_right) = main_content_edges(rect, dpi);
+        let refresh_width = pixel(32, dpi);
+        let refresh_left = content_right + pixel(1, dpi) - refresh_width;
+        let header = [
+            (
+                ID_SETTINGS_TITLE,
+                [
+                    content_left,
+                    pixel(8, dpi),
+                    refresh_left - pixel(8, dpi) - content_left,
+                    pixel(32, dpi),
+                ],
+            ),
+            (
+                ID_SETTINGS_BACK,
+                [refresh_left, pixel(8, dpi), refresh_width, pixel(32, dpi)],
+            ),
+        ];
+        let root_positioned =
+            self.position_changed_controls(header.into_iter().chain(main_footer_bounds(rect, dpi)));
+        let width = (rect.right * 96 / dpi as i32).max(MIN_WIDTH);
+        let height = (rect.bottom * 96 / dpi as i32).max(MIN_MAIN_BODY_HEIGHT);
+        let panel = self.settings_panel.as_ref().unwrap();
+        // 用同一组可见选项计算面板高度和控件位置，收起子选项时不留空行
+        let general_options = GENERAL_OPTIONS
+            .into_iter()
+            .filter(|&id| id != ID_HIDE_FROM_TASKBAR || self.settings.close_to_tray);
+        let panel_positioned = panel.set_bounds(
+            [
+                pixel(12, dpi),
+                pixel(52, dpi),
+                pixel(width - 24, dpi),
+                pixel(height - 96, dpi),
+            ],
+            dpi,
+            general_options.clone().count(),
+        );
+        let body_width = panel.client_width() * 96 / dpi as i32;
+        let scroll_offset = panel.scroll_offset();
+        let english = self.settings.language == Language::English;
+        let about_value_left = if english { 66 } else { 48 };
         let [general, shortcut, presets, about] = panel.sections();
         let inner_width = body_width - 24;
         let field_left = if english { 84 } else { 76 };
@@ -2951,7 +3044,7 @@ impl App {
             self.autostart_width = ui_theme::checkbox_width(self.control(ID_AUTOSTART), dpi);
         }
         let autostart_width = self.autostart_width.unwrap_or(max_width).min(max_width);
-        for (index, id) in GENERAL_OPTIONS.into_iter().enumerate() {
+        for (index, id) in general_options.enumerate() {
             let top = general.top + 55 + index as i32 * OPTION_PITCH;
             positions.push((id, 12, top, inner_width, row_height));
             if id == ID_AUTOSTART {
@@ -2977,81 +3070,30 @@ impl App {
                 32,
             ));
         }
-        let body_positions: Vec<_> = positions
-            .into_iter()
-            .filter_map(|(id, x, y, width, height)| {
-                let control = self.controls.iter().find(|control| control.id == id)?;
-                let mut bounds = [
-                    pixel(x, dpi),
-                    pixel(y, dpi) - scroll_offset,
-                    pixel(width, dpi),
-                    pixel(height, dpi),
-                ];
-                debug_assert!(settings_body_control(id));
-                match id {
-                    ID_HOTKEY_ENABLED => bounds[0] = settings_action_right - bounds[2],
-                    ID_HIDE_FROM_TASKBAR => {
-                        // 子选项与「关闭至托盘」文字起点按实际像素对齐
-                        let indent = ui_theme::checkbox_text_offset(dpi);
-                        bounds[0] += indent;
-                        bounds[2] -= indent;
-                    }
-                    ID_AUTOSTART => bounds[2] = autostart_width,
-                    ID_AUTOSTART_INFO => bounds[0] += autostart_width + info_gap,
-                    _ => {}
-                }
-                // 缓存请求尺寸，避免原生下拉框将展开高度折算为可见高度后反复移动
-                (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
-            })
-            .collect();
-        // 两种父窗口分别批量布局，避免跨父窗口的 DeferWindowPos 批次失败
-        let root_positions: Vec<_> = root_bounds
-            .into_iter()
-            .chain(main_footer_bounds(rect, dpi))
-            .filter_map(|(id, bounds)| {
-                debug_assert!(!settings_body_control(id));
-                let control = self.controls.iter().find(|control| control.id == id)?;
-                (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
-            })
-            .collect();
-        let root_positioned = position_controls(&root_positions);
-        let slider_aligned = root_positioned
-            && ui_theme::align_horizontal_trackbar(
-                self.control(ID_SLIDER),
-                content_left,
-                content_right,
-            );
-        let body_positioned = position_controls(&body_positions);
+        let body_bounds = positions.into_iter().map(|(id, x, y, width, height)| {
+            let mut bounds = [
+                pixel(x, dpi),
+                pixel(y, dpi) - scroll_offset,
+                pixel(width, dpi),
+                pixel(height, dpi),
+            ];
+            debug_assert!(settings_body_control(id));
+            match id {
+                ID_HOTKEY_ENABLED => bounds[0] = settings_action_right - bounds[2],
+                ID_AUTOSTART => bounds[2] = autostart_width,
+                ID_AUTOSTART_INFO => bounds[0] += autostart_width + info_gap,
+                _ => {}
+            }
+            (id, bounds)
+        });
+        let body_positioned = self.position_changed_controls(body_bounds);
         if body_positioned {
-            panel.commit_layout(scroll_offset);
+            self.settings_panel
+                .as_ref()
+                .unwrap()
+                .commit_layout(scroll_offset);
         }
-        if panel_positioned && root_positioned && slider_aligned && body_positioned {
-            for (hwnd, bounds) in body_positions.into_iter().chain(root_positions) {
-                if let Some(control) = self
-                    .controls
-                    .iter_mut()
-                    .find(|control| control.hwnd == hwnd)
-                {
-                    control.bounds = Some(bounds);
-                }
-            }
-            self.layout_size = Some(size);
-        } else {
-            // 失败的批次可能已移动部分控件，下一次布局重新应用全部尺寸
-            self.layout_size = None;
-            for control in &mut self.controls {
-                control.bounds = None;
-            }
-        }
-        ui_theme::update_hotkey_metrics(self.control(ID_HOTKEY_INPUT));
-        for index in 0..5 {
-            ui_theme::update_input_metrics(self.control(ID_PRESET_INPUT + index));
-        }
-        fit_list_columns(self.control(ID_CHANGED_LIST));
-        if dpi_changed {
-            self.refresh_changed_list(false);
-        }
-        MAIN_REDRAW.with(WindowRedraw::request);
+        root_positioned && panel_positioned && body_positioned
     }
 
     unsafe fn mini_detail_title_visible(&self) -> bool {
@@ -3224,7 +3266,7 @@ impl App {
         ]
     }
 
-    unsafe fn layout_mini(&mut self, rect: RECT, dpi: u32) {
+    unsafe fn layout_mini(&mut self, rect: RECT, dpi: u32) -> bool {
         let show_title = self.mini_detail_title_visible();
         set_control_visible(self.control(ID_MINI_TITLE), show_title);
         self.update_mini_action_visibility();
@@ -3234,34 +3276,11 @@ impl App {
         } else {
             Self::vertical_mini_bounds(rect, dpi, show_title, self.mini_detail.is_some())
         };
-        let positions: Vec<_> = bounds
-            .into_iter()
-            .filter_map(|(id, bounds)| {
-                let control = self.controls.iter().find(|control| control.id == id)?;
-                (control.bounds != Some(bounds)).then_some((control.hwnd, bounds))
-            })
-            .collect();
-        if position_controls(&positions) {
-            for (hwnd, bounds) in positions {
-                if let Some(control) = self
-                    .controls
-                    .iter_mut()
-                    .find(|control| control.hwnd == hwnd)
-                {
-                    control.bounds = Some(bounds);
-                }
-            }
-            self.layout_size = Some((rect.right, rect.bottom, dpi));
-        } else {
-            self.layout_size = None;
-            for control in &mut self.controls {
-                control.bounds = None;
-            }
-        }
+        let positioned = self.position_changed_controls(bounds);
         if let Some(list) = &self.mini_list {
             list.fit_columns();
         }
-        MAIN_REDRAW.with(WindowRedraw::request);
+        positioned
     }
 
     unsafe fn set_mini_mode(&mut self, mini: bool) -> bool {
@@ -3364,6 +3383,12 @@ impl App {
         if !previous_mini || !mini {
             self.mini_detail = None;
         }
+        if previous_mini && !mini {
+            if let Some(list) = &mut self.mini_list {
+                list.suspend();
+            }
+            set_text(self.control(ID_MINI_TITLE), "");
+        }
         self.pending_mini_selection = None;
         self.pending_mini_activation = None;
         self.window_query.clear();
@@ -3394,12 +3419,6 @@ impl App {
         self.update_page_visibility();
         self.layout();
         self.refresh_changed_list(false);
-        if !previous_mini && mini {
-            // 先清理已关闭的窗口，再为当前列表读取隐私名称和图标
-            self.sync_mini_list();
-        } else if !mini {
-            self.refresh_window_options();
-        }
         self.update_mini_view();
         self.update_enabled();
         SetFocus(self.control(
@@ -3457,26 +3476,29 @@ impl App {
         }
     }
 
-    unsafe fn sync_mini_list(&mut self) {
-        if !self.mini_mode {
-            return;
+    unsafe fn list_entry(&mut self, index: usize) -> crate::mini_list::Entry {
+        let title = self.display_name(index);
+        let row = &self.changed_windows[index];
+        let image = self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
+            icons.icon_index(&row.window, row.token)
+        });
+        crate::mini_list::Entry {
+            identity: row.window.identity(),
+            token: row.token,
+            title,
+            transparency: row.transparency,
+            image,
         }
+    }
+
+    unsafe fn sync_mini_list(&mut self) {
         let entries = (0..self.changed_windows.len())
-            .map(|index| {
-                let title = self.display_name(index);
-                let row = &self.changed_windows[index];
-                let image = self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
-                    icons.icon_index(&row.window, row.token)
-                });
-                crate::mini_list::Entry {
-                    identity: row.window.identity(),
-                    token: row.token,
-                    title,
-                    transparency: row.transparency,
-                    image,
-                }
-            })
+            .map(|index| self.list_entry(index))
             .collect();
+        self.apply_mini_entries(entries);
+    }
+
+    unsafe fn apply_mini_entries(&mut self, entries: Vec<crate::mini_list::Entry>) {
         if let Some(list) = &mut self.mini_list {
             if let Err(error) = list.sync(entries) {
                 self.report_error(&error);
@@ -3484,14 +3506,20 @@ impl App {
         }
     }
 
+    // 控制器按令牌排序，拖动滑条时可直接定位并再次核对窗口身份
+    fn changed_index(&self, window: &WindowInfo, token: usize) -> Option<usize> {
+        self.changed_windows
+            .binary_search_by_key(&token, |row| row.token)
+            .ok()
+            .filter(|&index| same_window(&self.changed_windows[index].window, window))
+    }
+
     fn mini_detail_index(&self) -> Option<usize> {
         let (window, token) = self.mini_detail.as_ref()?;
         if !self.selected_valid || !same_window(self.selected.as_ref()?, window) {
             return None;
         }
-        self.changed_windows
-            .iter()
-            .position(|row| row.matches(window, *token))
+        self.changed_index(window, *token)
     }
 
     unsafe fn update_mini_view(&mut self) {
@@ -3555,14 +3583,10 @@ impl App {
         {
             return;
         }
-        let Some(row) = self
-            .changed_windows
-            .iter()
-            .find(|row| row.matches(window, token))
-        else {
+        let Some(index) = self.changed_index(window, token) else {
             return;
         };
-        self.mini_detail = Some((row.window.clone(), row.token));
+        self.mini_detail = Some((self.changed_windows[index].window.clone(), token));
         self.layout_size = None;
         self.update_mini_view();
         if main_window_active(self.hwnd) {
@@ -3666,6 +3690,7 @@ impl App {
                     ID_SETTINGS => true,
                     ID_SELF_LABEL => !self.settings_page,
                     ID_SETTINGS_TITLE | ID_SETTINGS_BACK | ID_EXIT => self.settings_page,
+                    ID_HIDE_FROM_TASKBAR => self.settings_page && self.settings.close_to_tray,
                     id if settings_body_control(id) => self.settings_page,
                     _ => !self.settings_page,
                 }
@@ -3693,6 +3718,7 @@ impl App {
         self.cancel_picker();
         self.hide_path_tooltip();
         if settings {
+            self.discard_window_options();
             self.clear_current_selection();
         }
         if self.settings_page != settings {
@@ -3704,9 +3730,6 @@ impl App {
             self.sync_autostart(None);
         } else {
             self.refresh_managed_windows();
-            if self.windows.is_none() {
-                self.refresh_window_options();
-            }
         }
         self.layout();
         set_button_selected(self.control(ID_SETTINGS), settings);
@@ -4126,13 +4149,6 @@ impl App {
                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
             );
             return;
-        }
-        if id == ID_PRIVACY && !self.mini_mode {
-            // 隐私选项改变后，隐藏列表及详情页不再保留上一种显示名称
-            if let Some(list) = &mut self.mini_list {
-                list.clear();
-            }
-            set_text(self.control(ID_MINI_TITLE), "");
         }
         self.refresh_changed_list(true);
     }
@@ -4765,9 +4781,9 @@ impl App {
             return;
         };
         // 以控制器的登记记录为准，容器恢复未完成时仍需监听
+        KillTimer(self.hwnd, TIMER_TARGET_ACTIVITY);
         if self.controller.is_empty() {
             self.window_events = None;
-            KillTimer(self.hwnd, TIMER_TARGET_ACTIVITY);
             return;
         }
         events.set_targets(self.controller.event_targets());
@@ -4775,13 +4791,13 @@ impl App {
     }
 
     unsafe fn arm_activity_timer(&mut self) {
-        KillTimer(self.hwnd, TIMER_TARGET_ACTIVITY);
         let delay = self
             .window_events
             .as_ref()
             .and_then(WindowEvents::next_delay_ms);
         if let Some(delay) = delay {
             if SetTimer(self.hwnd, TIMER_TARGET_ACTIVITY, delay, None) == 0 {
+                KillTimer(self.hwnd, TIMER_TARGET_ACTIVITY);
                 if !self.activity_timer_error {
                     self.activity_timer_error = true;
                     self.report_error(tr(
@@ -4801,8 +4817,10 @@ impl App {
             .as_mut()
             .map(|events| events.take_ready(self.picking))
             .unwrap_or_default();
+        let mut refresh = updates.refresh_list || self.changed_list_dirty;
         for (hwnd, token) in updates.ready {
-            for error in self.controller.maintain_transparency(hwnd, token) {
+            for error in self.controller.maintain_window(hwnd, token) {
+                refresh = true;
                 self.report_error(&error);
             }
         }
@@ -4812,8 +4830,9 @@ impl App {
                 .maintain_taskbar_hidden(updates.taskbar, true);
             self.report_taskbar_failures(taskbar_failures);
         }
-        if updates.refresh_list {
-            self.refresh_managed_windows_with_sync(updates.sync_containers);
+        // 纯位置变化只同步目标宿主，发生错误或移除失效登记时立即修正列表
+        if refresh || self.controller.len() != self.changed_windows.len() {
+            self.refresh_managed_windows_with_sync(updates.deferred_containers);
         } else {
             // 中间补检只重新安排下一次检查，不遍历全部窗口或重绘列表
             self.arm_activity_timer();
@@ -4854,6 +4873,11 @@ impl App {
     }
 
     unsafe fn refresh_changed_list(&mut self, force: bool) {
+        if !self.picking {
+            // 选窗成功也会走完整刷新，无需再消费拖动时合并的通知
+            self.pending_window_refresh = false;
+            self.pending_container_sync = false;
+        }
         for error in self.controller.sync_containers() {
             self.report_error(&error);
         }
@@ -4982,11 +5006,6 @@ impl App {
             }
         }
         self.rebuild_changed_list(&previous);
-        if !self.mini_mode && self.changed_windows.is_empty() {
-            if let Some(list) = &mut self.mini_list {
-                list.clear();
-            }
-        }
         drop(previous);
         let target = self.control(ID_TARGET);
         if let Some(selected) = &mut self.selected {
@@ -5013,7 +5032,10 @@ impl App {
             }
         }
         self.update_enabled();
-        self.sync_mini_list();
+        if self.mini_mode && self.changed_list_dirty {
+            // 主列表写入失败时，迷你列表仍可独立重建
+            self.sync_mini_list();
+        }
         self.update_mini_view();
         if !same_order {
             self.rebuild_window_options(false);
@@ -5032,24 +5054,30 @@ impl App {
             );
         }
         let mut text = Vec::new();
+        let mut mini_entries = self
+            .mini_mode
+            .then(|| Vec::with_capacity(self.changed_windows.len()));
         for index in 0..self.changed_windows.len() {
-            let title = self.display_name(index);
+            let entry = self.list_entry(index);
             let row = &self.changed_windows[index];
-            let image = self.icons.as_mut().map_or(I_IMAGENONE, |icons| {
-                icons.icon_index(&row.window, row.token)
-            });
             if !crate::list_layout::insert_row(
                 list,
                 index,
                 row.window.hwnd,
-                image,
-                &title,
+                entry.image,
+                &entry.title,
                 &mut text,
             ) || !crate::list_layout::set_list_pid(list, index, row.window.process_id)
                 || !set_list_percent(list, index, row.transparency)
             {
                 return false;
             }
+            if let Some(entries) = &mut mini_entries {
+                entries.push(entry);
+            }
+        }
+        if let Some(entries) = mini_entries {
+            self.apply_mini_entries(entries);
         }
         true
     }
@@ -5106,24 +5134,9 @@ impl App {
             self.sync_changed_selection();
             if !self.changed_windows.is_empty() {
                 let target_top = top_window
-                    .and_then(|anchor| {
-                        self.changed_windows
-                            .iter()
-                            .position(|row| row.matches(&anchor.window, anchor.token))
-                    })
+                    .and_then(|anchor| self.changed_index(&anchor.window, anchor.token))
                     .unwrap_or_else(|| top.min(self.changed_windows.len() - 1));
-                let mut bounds = RECT {
-                    left: LVIR_BOUNDS as i32,
-                    ..zeroed()
-                };
-                if SendMessageW(list, LVM_GETITEMRECT, 0, &mut bounds as *mut RECT as isize) != 0 {
-                    let row_height = bounds.bottom - bounds.top;
-                    let current_top = SendMessageW(list, LVM_GETTOPINDEX, 0, 0);
-                    let distance = (target_top as isize - current_top) * row_height as isize;
-                    if row_height > 0 && distance != 0 {
-                        SendMessageW(list, LVM_SCROLL, 0, distance);
-                    }
-                }
+                crate::list_layout::restore_top_row(list, target_top);
             }
         }
         // 先按新行数收敛列宽，避免恢复重绘时原生列表先生成横向滚动条
@@ -5144,6 +5157,8 @@ impl App {
     }
 
     unsafe fn refresh(&mut self) {
+        // 即将重新枚举，避免受管窗口变化时先用旧候选重建一遍
+        self.windows = None;
         self.refresh_changed_list(false);
         if let Some(selected) = self.selected.clone() {
             let tracked = self
@@ -5160,7 +5175,7 @@ impl App {
         self.sync_changed_selection();
     }
 
-    // 托盘和迷你模式均不使用搜索框，释放候选标题与原生下拉列表
+    // 离开搜索界面后同时释放候选标题、身份列表和原生下拉项
     unsafe fn discard_window_options(&mut self) {
         invalidate_window_search();
         WINDOW_CHOICE.set(None);
@@ -5173,7 +5188,7 @@ impl App {
     }
 
     unsafe fn refresh_window_options(&mut self) {
-        if !self.mini_mode {
+        if !self.mini_mode && !self.settings_page {
             self.windows = Some(window_control::enumerate_windows());
             self.rebuild_window_options(false);
         }
@@ -5188,7 +5203,7 @@ impl App {
         };
         let candidates = filter_windows(
             windows,
-            &self.changed_windows,
+            |identity| self.controller.contains_identity(identity),
             &self.window_query,
             GetCurrentProcessId(),
         );
@@ -5378,9 +5393,7 @@ impl App {
                     && !self.changed_list_dirty
                     && GetCapture() == self.control(target_slider_id());
                 let index = if preview {
-                    self.changed_windows
-                        .iter()
-                        .position(|row| row.matches(window, token))
+                    self.changed_index(window, token)
                 } else {
                     None
                 };
@@ -5429,9 +5442,7 @@ impl App {
         next_picker_version();
         self.picker_overlay = None;
         self.picker_warning = None;
-        PICK_FINISH.with(|pending| {
-            pending.borrow_mut().take();
-        });
+        PICK_FINISH.set(None);
         if !self.picking {
             if self.pending_window_refresh {
                 self.refresh_managed_windows_with_sync(false);
@@ -5501,6 +5512,11 @@ impl App {
             EVENT_DISMISS_PATH => {
                 self.hide_path_tooltip();
             }
+            EVENT_COPY_PATH if self.settings_page => {
+                if let Some(tooltip) = &self.path_tooltip {
+                    tooltip.copy_path();
+                }
+            }
             EVENT_SETTINGS_SCROLL => {
                 let mut client: RECT = zeroed();
                 let layout_current = GetClientRect(self.hwnd, &mut client) != 0
@@ -5524,13 +5540,16 @@ impl App {
             EVENT_WINDOW_SEARCH
                 if parameter as usize == search_version()
                     && !search_composing()
+                    && !self.settings_page
                     && !self.mini_mode =>
             {
                 if let Some(request) = SEARCH_REQUEST.with(|request| request.borrow_mut().take()) {
+                    let load =
+                        request.refresh || (self.windows.is_none() && request.query.is_some());
                     if let Some(query) = request.query {
                         self.window_query = query;
                     }
-                    if request.refresh {
+                    if load {
                         self.windows = Some(window_control::enumerate_windows());
                     }
                     self.rebuild_window_options(request.open);
@@ -5549,13 +5568,14 @@ impl App {
                         .find(|row| row.window.identity() == requested)
                         .map(|row| row.window.clone())
                         .or_else(|| {
-                            window_control::describe_window(requested.0)
+                            window_control::describe_window(requested.hwnd)
                                 .filter(|current| current.identity() == requested)
                         });
                     self.window_query.clear();
                     set_combo_updating(true);
                     SendMessageW(self.control(ID_WINDOWS), CB_SHOWDROPDOWN, 0, 0);
                     set_combo_updating(false);
+                    self.windows = None;
                     self.select(current, true);
                     self.refresh_window_options();
                 }
@@ -5574,6 +5594,7 @@ impl App {
                 if !foreground.is_null() && process_id != GetCurrentProcessId() {
                     self.cancel_picker();
                     if !self.mini_mode {
+                        self.discard_window_options();
                         self.clear_current_selection();
                     }
                 }
@@ -5623,12 +5644,8 @@ impl App {
             {
                 if let Some((requested, token)) = self.pending_mini_selection.take() {
                     self.refresh_changed_list(false);
-                    let current = self
-                        .changed_windows
-                        .iter()
-                        .find(|row| row.matches(&requested, token))
-                        .map(|row| row.window.clone());
-                    if let Some(window) = current {
+                    if let Some(index) = self.changed_index(&requested, token) {
+                        let window = self.changed_windows[index].window.clone();
                         self.select(Some(window), true);
                         self.show_mini_detail(&requested, token);
                     }
@@ -5659,10 +5676,7 @@ impl App {
                             .is_some_and(|(detail, detail_token)| {
                                 *detail_token == token && same_window(detail, &window)
                             })
-                        && self
-                            .changed_windows
-                            .iter()
-                            .any(|row| row.matches(&window, token));
+                        && self.changed_index(&window, token).is_some();
                     if current {
                         if let Err(error) = self.controller.activate(&window) {
                             self.report_error(&error);
@@ -5701,19 +5715,15 @@ impl App {
                     && owns_picker_capture(self.hwnd) =>
             {
                 SetCursor(LoadCursorW(null_mut(), IDC_CROSS));
-                let mut point: POINT = zeroed();
-                let target = if GetCursorPos(&mut point) != 0 {
-                    window_control::describe_window(GetAncestor(WindowFromPoint(point), GA_ROOT))
-                } else {
-                    None
-                };
                 if let Some(overlay) = &mut self.picker_overlay {
-                    if let Some(window) = target {
-                        if let Err(error) = overlay.show(&window) {
-                            self.picker_warning.get_or_insert(error);
-                        }
+                    let mut point: POINT = zeroed();
+                    let target = if GetCursorPos(&mut point) != 0 {
+                        window_control::picker_target(GetAncestor(WindowFromPoint(point), GA_ROOT))
                     } else {
-                        overlay.hide();
+                        None
+                    };
+                    if let Err(error) = overlay.show(target) {
+                        self.picker_warning.get_or_insert(error);
                     }
                 }
             }
@@ -5723,12 +5733,11 @@ impl App {
                     && owns_picker_capture(self.hwnd) =>
             {
                 let target = PICK_FINISH
-                    .with(|pending| pending.borrow_mut().take())
+                    .take()
                     .filter(|(_, revision)| *revision == parameter as usize)
-                    .and_then(|(target, _)| target)
-                    .and_then(|requested| {
+                    .and_then(|(requested, _)| {
                         window_control::describe_window(requested.hwnd)
-                            .filter(|current| same_window(current, &requested))
+                            .filter(|current| current.identity() == requested)
                     });
                 self.picker_overlay = None;
                 self.picking = false;
@@ -5739,8 +5748,11 @@ impl App {
                         invalidate_window_search();
                         self.window_query.clear();
                     }
+                    let had_options = self.windows.take().is_some();
                     self.select(Some(window.clone()), true);
-                    self.refresh_window_options();
+                    if had_options {
+                        self.refresh_window_options();
+                    }
                     if self.mini_mode {
                         if let Some(token) = self
                             .changed_windows
@@ -5801,13 +5813,6 @@ impl App {
                     }
                     ID_SETTINGS => self.show_page(!self.settings_page),
                     ID_SETTINGS_BACK => self.show_page(false),
-                    ID_AUTOSTART_INFO
-                        if self.settings_page && (parameter as u32 >> 16) == BN_CLICKED =>
-                    {
-                        if let Some(tooltip) = &self.path_tooltip {
-                            tooltip.copy_path();
-                        }
-                    }
                     ID_AUTOSTART
                         if self.settings_page
                             && (parameter as u32 >> 16) == BN_CLICKED
@@ -5821,8 +5826,14 @@ impl App {
                             && (parameter as u32 >> 16) == BN_CLICKED
                             && IsWindowEnabled(self.control(id as i32)) != 0 =>
                     {
+                        let was_close_to_tray = self.settings.close_to_tray;
                         let result = self.save_tray_options();
                         self.sync_tray_options();
+                        if self.settings.close_to_tray != was_close_to_tray {
+                            self.layout_size = None;
+                            self.layout();
+                            self.update_page_visibility();
+                        }
                         if let Err(error) = result {
                             self.report_error(&error);
                         }
@@ -5898,9 +5909,7 @@ impl Drop for App {
             self.mini_list = None;
             self.settings_panel = None;
             ui_theme::set_window_badges(std::iter::empty());
-            PICK_FINISH.with(|pending| {
-                pending.borrow_mut().take();
-            });
+            PICK_FINISH.set(None);
             if IsWindow(self.control(ID_CHANGED_LIST)) != 0 {
                 SendMessageW(
                     self.control(ID_CHANGED_LIST),
@@ -6432,6 +6441,13 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             let id = (wparam & 0xffff) as i32;
             let notification = ((wparam >> 16) & 0xffff) as u32;
+            if id == ID_AUTOSTART_INFO {
+                // 自绘按钮由系统识别双击，第一次单击不触碰剪贴板
+                if notification == BN_DBLCLK {
+                    post(hwnd, EVENT_COPY_PATH, 0);
+                }
+                return 0;
+            }
             if id == ID_MINI_OPEN {
                 if notification == BN_CLICKED && !state.is_null() {
                     if let Ok(mut app) = (*state).try_borrow_mut() {
@@ -6445,6 +6461,13 @@ unsafe extern "system" fn window_proc(
             if id == ID_WINDOWS {
                 if !combo_updating() && !state.is_null() {
                     match notification {
+                        CBN_SETFOCUS
+                            if GetKeyState(VK_LBUTTON as i32) >= 0
+                                && WINDOW_OPTIONS.with_borrow(Vec::is_empty) =>
+                        {
+                            // 鼠标点击由松开和展开通知刷新，Tab 聚焦也要支持方向键选窗
+                            queue_window_search(hwnd, false, true, None);
+                        }
                         CBN_EDITCHANGE if !search_composing() => {
                             queue_window_search(hwnd, true, false, Some(read_text(lparam as HWND)));
                         }
@@ -6670,9 +6693,9 @@ unsafe extern "system" fn window_proc(
                 y: (position >> 16) as u16 as i16 as i32,
             };
             let target =
-                window_control::describe_window(GetAncestor(WindowFromPoint(point), GA_ROOT));
+                window_control::picker_target(GetAncestor(WindowFromPoint(point), GA_ROOT));
             let revision = picker_version();
-            PICK_FINISH.with(|pending| *pending.borrow_mut() = Some((target, revision)));
+            PICK_FINISH.set(target.map(|identity| (identity, revision)));
             post(hwnd, EVENT_PICK_FINISH, revision as isize);
             return 0;
         }
