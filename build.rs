@@ -6,11 +6,11 @@ use std::{
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=assets/app.manifest");
-    println!("cargo:rerun-if-changed=assets/trans.rc");
-    println!("cargo:rerun-if-changed=assets/trans.ico");
-    println!("cargo:rerun-if-changed=assets/lucide-focus-LICENSE.txt");
-    println!("cargo:rerun-if-changed=assets/lucide-rotate-cw-LICENSE.txt");
+    println!("cargo:rerun-if-changed=assets/windows/app.manifest");
+    println!("cargo:rerun-if-changed=assets/windows/trans.rc");
+    println!("cargo:rerun-if-changed=assets/icons/trans.ico");
+    println!("cargo:rerun-if-changed=assets/lucide/focus-LICENSE.txt");
+    println!("cargo:rerun-if-changed=assets/lucide/rotate-cw-LICENSE.txt");
     println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
     for variable in [
         "RC",
@@ -31,18 +31,18 @@ fn main() {
 
     let project_dir =
         PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is not set"));
-    let manifest_path = project_dir.join("assets").join("app.manifest");
+    let assets_dir = project_dir.join("assets");
+    let manifest_path = assets_dir.join("windows/app.manifest");
     assert!(
         manifest_path.is_absolute(),
         "manifest path must be absolute"
     );
     assert!(manifest_path.is_file(), "application manifest is missing");
 
-    let assets_dir = project_dir.join("assets");
-    let resource_script = assets_dir.join("trans.rc");
+    let resource_script = assets_dir.join("windows/trans.rc");
     assert!(resource_script.is_file(), "icon resource script is missing");
     assert!(
-        assets_dir.join("trans.ico").is_file(),
+        assets_dir.join("icons/trans.ico").is_file(),
         "application icon is missing"
     );
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR is not set"));

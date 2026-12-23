@@ -3,53 +3,13 @@
 #[cfg(windows)]
 mod app;
 #[cfg(windows)]
-mod autostart;
+mod config;
 #[cfg(windows)]
-mod compact_menu;
+mod platform;
 #[cfg(windows)]
-mod container_frame;
+mod ui;
 #[cfg(windows)]
-mod hotkey;
-#[cfg(windows)]
-mod list_layout;
-#[cfg(windows)]
-mod list_scrollbar;
-#[cfg(windows)]
-mod localization;
-#[cfg(windows)]
-mod mini_list;
-#[cfg(windows)]
-mod mini_orientation_icon;
-#[cfg(windows)]
-mod path_tooltip;
-#[cfg(windows)]
-mod picker_overlay;
-#[cfg(windows)]
-mod presentation;
-#[cfg(windows)]
-mod settings;
-#[cfg(windows)]
-mod settings_panel;
-#[cfg(windows)]
-mod taskbar;
-#[cfg(windows)]
-mod tooltip_surface;
-#[cfg(windows)]
-mod tray;
-#[cfg(windows)]
-mod ui_theme;
-#[cfg(windows)]
-mod window_container;
-#[cfg(windows)]
-mod window_control;
-#[cfg(windows)]
-mod window_events;
-#[cfg(windows)]
-mod window_redraw;
-#[cfg(windows)]
-mod window_search;
-#[cfg(windows)]
-mod window_topmost;
+mod window;
 
 #[cfg(windows)]
 fn main() {

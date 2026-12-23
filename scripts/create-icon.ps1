@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 
 $workspaceDir = [System.IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-$assetsDir = Join-Path $workspaceDir 'assets'
+$assetsDir = Join-Path $workspaceDir 'assets\icons'
 $previewPath = Join-Path $assetsDir 'trans.png'
 $iconPath = Join-Path $assetsDir 'trans.ico'
 
