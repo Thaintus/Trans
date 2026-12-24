@@ -34,7 +34,8 @@ use checkbox::compact_checkbox_proc;
 pub(crate) use checkbox::{checkbox_width, install_checkbox_theme};
 pub(crate) use inputs::{
     draw_combo_item, install_combo_theme, install_dropdown_theme, install_hotkey_theme,
-    install_input_theme, update_combo_metrics, update_input_metrics, wheel_scroll,
+    install_input_theme, install_percent_input_theme, update_combo_metrics, update_input_metrics,
+    wheel_scroll,
 };
 pub(crate) use list::{draw_header, draw_list, draw_scrollbar};
 pub(crate) use settings_title::draw_settings_title;

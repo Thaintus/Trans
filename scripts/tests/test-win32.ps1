@@ -467,6 +467,39 @@ try {
     $hotkeyTitle = Get-Control 145
     $hotkeyTitleTop = [TransSmokeNativeV1]::Bounds($hotkeyTitle).Top
     $autostartBounds = [TransSmokeNativeV1]::Bounds($autostart)
+    $transparencyTitle = [TransSmokeNativeV1]::Bounds((Get-Control 166))
+    $selfSlider = Get-Control 167
+    $selfPercent = Get-Control 168
+    $selfPanel = [TransSmokeNativeV1]::GetParent($selfSlider)
+    $sliderBounds = [TransSmokeNativeV1]::Bounds($selfSlider)
+    $percentBounds = [TransSmokeNativeV1]::Bounds($selfPercent)
+    Assert-Smoke ((Get-Caption 166) -eq '透明度' -and
+        $autostartBounds.Bottom -le $transparencyTitle.Top -and
+        $transparencyTitle.Bottom -le $sliderBounds.Top -and $sliderBounds.Bottom -le $hotkeyTitleTop -and
+        $sliderBounds.Right -lt $percentBounds.Left -and
+        [Math]::Abs(($sliderBounds.Top + $sliderBounds.Bottom) - ($percentBounds.Top + $percentBounds.Bottom)) -le 2) 'transparency_between_general_and_shortcut'
+    Assert-Smoke ((Get-Caption 168) -eq '0' -and
+        [TransSmokeNativeV1]::Send($selfSlider, 0x0401, 0, 0) -eq 0 -and
+        [TransSmokeNativeV1]::Send($selfSlider, 0x0402, 0, 0) -eq 80) 'self_transparency_range'
+    [void][TransSmokeNativeV1]::Send($selfSlider, 0x0405, 1, 20)
+    [void][TransSmokeNativeV1]::Send($selfPanel, 0x0114, 5, $selfSlider.ToInt64())
+    Wait-Smoke { (Get-Caption 168) -eq '20' -and (Get-Caption 131) -eq '20%' } 'self transparency slider preview'
+    Assert-Smoke ([IO.File]::ReadAllText($settingsPath) -match '(?m)^self_transparency=0\r?$') 'self_slider_preview_does_not_save'
+    [void][TransSmokeNativeV1]::Send($selfPanel, 0x0114, 8, $selfSlider.ToInt64())
+    Wait-Smoke { [IO.File]::ReadAllText($settingsPath) -match '(?m)^self_transparency=20\r?$' } 'self transparency slider saved'
+    [TransSmokeNativeV1]::SetText($selfPercent, '7')
+    Wait-Smoke { [TransSmokeNativeV1]::Send($selfSlider, 0x0400, 0, 0) -eq 7 -and (Get-Caption 131) -eq '7%' } 'self transparency number preview'
+    Assert-Smoke ([IO.File]::ReadAllText($settingsPath) -match '(?m)^self_transparency=20\r?$') 'self_percent_preview_does_not_save'
+    foreach ($sample in @(@{text='100'; value=80}, @{text=''; value=80}, @{text='0'; value=0})) {
+        [TransSmokeNativeV1]::SetText($selfPercent, $sample.text)
+        # 发送 EN_KILLFOCUS 走原生输入框提交路径，无需移动桌面焦点
+        [void][TransSmokeNativeV1]::Send($selfPanel, 0x0111, ((0x0200 -shl 16) -bor 168), $selfPercent.ToInt64())
+        Wait-Smoke {
+            (Get-Caption 168) -eq [string]$sample.value -and
+            [TransSmokeNativeV1]::Send((Get-Control 132), 0x0400, 0, 0) -eq $sample.value -and
+            [IO.File]::ReadAllText($settingsPath) -match ('(?m)^self_transparency=' + $sample.value + '\r?$')
+        } "self transparency number commit '$($sample.text)'"
+    }
     $iconsBounds = [TransSmokeNativeV1]::Bounds((Get-Control 143))
     Assert-Smoke ($trayBounds.Bottom -le $hideBounds.Top -and
         $hideBounds.Left -eq $trayBounds.Left -and $hideBounds.Left -eq $privacyBounds.Left -and
@@ -517,6 +550,7 @@ try {
     Assert-Smoke ([TransSmokeNativeV1]::Send($languageCombo, 0x0147, 0, 0) -eq 1 -and [TransSmokeNativeV1]::Send($languageCombo, 0x0157, 0, 0) -eq 0) 'language_dropdown_keyboard_commits_english'
     Assert-Smoke ((Get-Caption 140) -eq 'Settings' -and (Get-Caption 151) -eq 'General' -and (Get-Caption 146) -eq 'Exit Trans') 'switch_english_immediately'
     Assert-Smoke ((Get-Caption 158) -eq 'Start with Windows') 'autostart_caption_english'
+    Assert-Smoke ((Get-Caption 166) -eq 'Transparency') 'transparency_caption_english'
     Assert-Smoke ((Get-Caption 162) -eq 'Hide from taskbar') 'hide_from_taskbar_caption_english'
     $englishInfo = Assert-PathButton 'Copy current executable path' 'path_button_aligned_english'
     Assert-Smoke ($englishInfo.Left -gt $infoBounds.Left) 'path_button_tracks_english_caption'
@@ -579,12 +613,15 @@ try {
     $afterWheel = [TransSmokeNativeV1]::Bounds((Get-Control 151))
     Assert-Smoke ($afterWheel.Top -lt $beforeWheel.Top) 'minimum_settings_wheel_scrolls_content' @{ beforeTop = $beforeWheel.Top; afterTop = $afterWheel.Top }
     Save-Screenshot '03-settings-english-minimum-scrolled'
-    [void][TransSmokeNativeV1]::Send($panel, 0x020A, 4287102976, 0)
-    [void][TransSmokeNativeV1]::Send($panel, 0x020A, 4287102976, 0)
     Wait-Smoke {
         $viewportBounds = [TransSmokeNativeV1]::Bounds($panel)
         $hotkeyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 148))
-        $hotkeyBounds.Top -ge $viewportBounds.Top -and $hotkeyBounds.Bottom -le $viewportBounds.Bottom
+        if ($hotkeyBounds.Top -ge $viewportBounds.Top -and $hotkeyBounds.Bottom -le $viewportBounds.Bottom) {
+            return $true
+        }
+        $line = if ($hotkeyBounds.Bottom -gt $viewportBounds.Bottom) { 1 } else { 0 }
+        [void][TransSmokeNativeV1]::Send($panel, 0x0115, $line, 0)
+        return $false
     } 'hotkey row enters minimum settings viewport'
     $viewportBounds = [TransSmokeNativeV1]::Bounds($panel)
     $hotkeyBounds = [TransSmokeNativeV1]::Bounds((Get-Control 148))

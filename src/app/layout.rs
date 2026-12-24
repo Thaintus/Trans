@@ -561,10 +561,12 @@ impl App {
                     ID_SETTINGS => fonts[2],
                     ID_SELF_LABEL => fonts[3],
                     ID_MINI_LIST => fonts[5],
-                    5 | ID_CHANGED_TITLE | ID_MINI_TITLE => fonts[4],
-                    ID_BASIC_TITLE | ID_HOTKEY_TITLE | ID_PRESETS_TITLE | ID_VERSION_TITLE => {
-                        fonts[6]
-                    }
+                    5 | ID_CHANGED_TITLE | ID_MINI_TITLE | ID_SETTINGS_PERCENT => fonts[4],
+                    ID_BASIC_TITLE
+                    | ID_TRANSPARENCY_TITLE
+                    | ID_HOTKEY_TITLE
+                    | ID_PRESETS_TITLE
+                    | ID_VERSION_TITLE => fonts[6],
                     _ => fonts[0],
                 };
                 let font = if font.is_null() {
@@ -609,18 +611,14 @@ impl App {
                 }
             }
             self.changed_list_dirty = true;
-            SendMessageW(
-                self.control(ID_SLIDER),
-                TBM_SETTHUMBLENGTH,
-                pixel(32, dpi) as usize,
-                0,
-            );
-            SendMessageW(
-                self.control(ID_MINI_SLIDER),
-                TBM_SETTHUMBLENGTH,
-                pixel(32, dpi) as usize,
-                0,
-            );
+            for id in [ID_SLIDER, ID_MINI_SLIDER, ID_SETTINGS_SLIDER] {
+                SendMessageW(
+                    self.control(id),
+                    TBM_SETTHUMBLENGTH,
+                    pixel(32, dpi) as usize,
+                    0,
+                );
+            }
             theme::update_combo_metrics(self.control(ID_WINDOWS), dpi);
             theme::update_combo_metrics(self.control(ID_LANGUAGE), dpi);
         }
@@ -684,7 +682,7 @@ impl App {
         for (index, bounds) in positions {
             let control = &mut self.controls[index];
             let previous = control.bounds.replace(bounds);
-            if (control.id == ID_HOTKEY_INPUT
+            if (matches!(control.id, ID_HOTKEY_INPUT | ID_SETTINGS_PERCENT)
                 || (ID_PRESET_INPUT..ID_PRESET_INPUT + 5).contains(&control.id))
                 && previous.is_none_or(|old| old[2..] != bounds[2..])
             {
@@ -882,8 +880,9 @@ impl App {
         let scroll_offset = panel.scroll_offset();
         let english = self.settings.language == Language::English;
         let about_value_left = if english { 66 } else { 48 };
-        let [general, shortcut, presets, about] = panel.sections();
+        let [general, transparency, shortcut, presets, about] = panel.sections();
         let inner_width = body_width - 24;
+        let percent_width = 50;
         let field_left = if english { 84 } else { 76 };
         let label_width = field_left - 18;
         let enabled_width = if english { 88 } else { 64 };
@@ -907,6 +906,27 @@ impl App {
                 general.top + 10,
                 body_width - field_left - 12,
                 120,
+            ),
+            (
+                ID_TRANSPARENCY_TITLE,
+                12,
+                transparency.header,
+                inner_width,
+                HEADER_HEIGHT,
+            ),
+            (
+                ID_SETTINGS_SLIDER,
+                12,
+                transparency.top + 10,
+                inner_width - percent_width - 12,
+                32,
+            ),
+            (
+                ID_SETTINGS_PERCENT,
+                body_width - 12 - percent_width,
+                transparency.top + 11,
+                percent_width,
+                30,
             ),
             (
                 ID_HOTKEY_TITLE,
@@ -1037,6 +1057,9 @@ impl App {
                     debug_assert!(settings_body_control(id));
                     match id {
                         ID_HOTKEY_ENABLED => bounds[0] = settings_action_right - bounds[2],
+                        ID_SETTINGS_PERCENT => {
+                            bounds[0] = settings_action_right + pixel(1, dpi) - bounds[2]
+                        }
                         ID_AUTOSTART => bounds[2] = autostart_width,
                         ID_AUTOSTART_INFO => bounds[0] += autostart_width + info_gap,
                         _ => {}
@@ -1106,12 +1129,6 @@ impl App {
         let visible = !self.settings_page && (!self.mini_mode || stage >= 3);
         let slider = self.control(ID_SELF_SLIDER);
         let focused = GetFocus() == slider;
-        if !visible && GetCapture() == slider {
-            let percent =
-                SendMessageW(slider, TBM_GETPOS, 0, 0).clamp(0, MAX_SELF_TRANSPARENCY as isize);
-            ReleaseCapture();
-            post(self.hwnd, EVENT_SELF_SLIDER, percent | 0x100);
-        }
         set_control_visible(slider, visible);
         if !visible
             && focused

@@ -74,16 +74,18 @@ struct PanelState {
 }
 
 impl PanelState {
-    fn sections(&self) -> [Section; 4] {
+    fn sections(&self) -> [Section; 5] {
         let general = Section::new(0, 64 + self.general_rows.get() as i32 * OPTION_PITCH);
-        let shortcut = Section::new(general.bottom + SECTION_GAP, 56);
+        let transparency = Section::new(general.bottom + SECTION_GAP, 52);
+        let shortcut = Section::new(transparency.bottom + SECTION_GAP, 56);
         let presets = Section::new(shortcut.bottom + SECTION_GAP, 74);
         let about = Section::new(presets.bottom + SECTION_GAP, 68);
-        [general, shortcut, presets, about]
+        [general, transparency, shortcut, presets, about]
     }
 
     fn content_height(&self) -> i32 {
-        pixels(self.sections()[3].bottom + 4, self.dpi.get())
+        let [.., about] = self.sections();
+        pixels(about.bottom + 4, self.dpi.get())
     }
 
     fn max_offset(&self) -> i32 {
@@ -547,7 +549,7 @@ impl SettingsPanel {
         self.state.content_width()
     }
 
-    pub fn sections(&self) -> [Section; 4] {
+    pub fn sections(&self) -> [Section; 5] {
         self.state.sections()
     }
 

@@ -29,6 +29,7 @@ impl App {
         self.sync_container_tooltip();
         if settings {
             self.sync_autostart(None);
+            self.sync_settings_transparency(false);
         } else {
             self.refresh_managed_windows();
         }
@@ -512,7 +513,42 @@ impl App {
         }
     }
 
+    unsafe fn sync_settings_transparency(&self, keep_draft: bool) {
+        sync_slider_position(self.control(ID_SETTINGS_SLIDER), self.self_transparency);
+        if keep_draft {
+            return;
+        }
+        let input = self.control(ID_SETTINGS_PERCENT);
+        let mut digits = percent_text(self.self_transparency);
+        // 百分号由输入框边缘绘制，原生编辑区只保留数字
+        let count = if self.self_transparency < 10 { 1 } else { 2 };
+        let mut current = [0u16; 4];
+        if GetWindowTextW(input, current.as_mut_ptr(), current.len() as i32) as usize != count
+            || current[..count] != digits[..count]
+        {
+            digits[count] = 0;
+            SetWindowTextW(input, digits.as_ptr());
+        }
+    }
+
+    pub(super) unsafe fn apply_settings_percent(&mut self, commit: bool) {
+        let input = self.control(ID_SETTINGS_PERCENT);
+        let value = read_text(input).parse::<u16>().ok();
+        let max = u16::from(MAX_SELF_TRANSPARENCY);
+        let percent = match value {
+            Some(value) if value <= max => value as u8,
+            Some(_) if commit => MAX_SELF_TRANSPARENCY,
+            None if commit => self.self_transparency,
+            _ => return,
+        };
+        self.update_self_transparency(percent, commit, !commit);
+    }
+
     pub(super) unsafe fn set_self_transparency(&mut self, percent: u8, save: bool) {
+        self.update_self_transparency(percent, save, false);
+    }
+
+    unsafe fn update_self_transparency(&mut self, percent: u8, save: bool, editing: bool) {
         let percent = percent.min(MAX_SELF_TRANSPARENCY);
         if percent != self.self_transparency {
             match apply_self_transparency(self.hwnd, percent, self.self_transparency) {
@@ -523,8 +559,11 @@ impl App {
                 Err(error) => self.report_error(&error),
             }
         }
-        let slider = self.control(ID_SELF_SLIDER);
-        sync_slider_position(slider, self.self_transparency);
+        sync_slider_position(self.control(ID_SELF_SLIDER), self.self_transparency);
+        if self.settings_page {
+            // 有效输入实时预览，保留光标、选区及前导零
+            self.sync_settings_transparency(editing && percent == self.self_transparency);
+        }
         if save && self.settings.self_transparency != self.self_transparency {
             if let Err(error) = self.save_current_settings() {
                 self.report_error(&format!(

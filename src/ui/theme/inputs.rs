@@ -1,5 +1,8 @@
 use super::*;
 
+const INPUT_HOVERED: usize = 1;
+const INPUT_PERCENT: usize = 2;
+
 pub unsafe fn install_combo_theme(combo: HWND, edit: HWND) -> bool {
     let empty = [0_u16];
     SetWindowTheme(combo, empty.as_ptr(), empty.as_ptr());
@@ -40,9 +43,17 @@ pub unsafe fn install_hotkey_theme(hwnd: HWND) -> bool {
 }
 
 pub unsafe fn install_input_theme(hwnd: HWND) -> bool {
+    install_input(hwnd, 0)
+}
+
+pub unsafe fn install_percent_input_theme(hwnd: HWND) -> bool {
+    install_input(hwnd, INPUT_PERCENT)
+}
+
+unsafe fn install_input(hwnd: HWND, flags: usize) -> bool {
     let empty = [0_u16];
     SetWindowTheme(hwnd, empty.as_ptr(), empty.as_ptr());
-    SetWindowSubclass(hwnd, Some(input_theme_proc), INPUT_THEME_SUBCLASS, 0) != 0
+    SetWindowSubclass(hwnd, Some(input_theme_proc), INPUT_THEME_SUBCLASS, flags) != 0
 }
 
 unsafe fn is_edit_control(hwnd: HWND) -> bool {
@@ -77,14 +88,39 @@ pub(crate) unsafe fn wheel_scroll(remainder: &Cell<i32>, wparam: WPARAM) -> Opti
 
 unsafe fn input_content_rect(hwnd: HWND, mut rect: RECT) -> RECT {
     let dpi = GetDpiForWindow(hwnd).max(96);
+    let mut flags = 0;
+    GetWindowSubclass(
+        hwnd,
+        Some(input_theme_proc),
+        INPUT_THEME_SUBCLASS,
+        &mut flags,
+    );
+    let percent = flags & INPUT_PERCENT != 0;
     let dc = GetDC(hwnd);
     let mut text_height = pixels(18, dpi);
+    let mut number_width = pixels(14, dpi);
+    let mut suffix_width = pixels(10, dpi);
     if !dc.is_null() {
         if let Some(_saved) = SavedDc::new(dc) {
             font_for(dc, hwnd);
             let mut metrics: TEXTMETRICW = zeroed();
             if GetTextMetricsW(dc, &mut metrics) != 0 {
                 text_height = metrics.tmHeight;
+            }
+            if percent {
+                // 编辑时固定两位数字的空间，未聚焦时将数值和百分号一起居中
+                let digits = if GetFocus() == hwnd {
+                    2
+                } else {
+                    GetWindowTextLengthW(hwnd).clamp(1, 3)
+                };
+                let mut size: SIZE = zeroed();
+                if GetTextExtentPoint32W(dc, windows_sys::core::w!("000"), digits, &mut size) != 0 {
+                    number_width = size.cx;
+                }
+                if GetTextExtentPoint32W(dc, windows_sys::core::w!("%"), 1, &mut size) != 0 {
+                    suffix_width = size.cx;
+                }
             }
         }
         ReleaseDC(hwnd, dc);
@@ -93,10 +129,16 @@ unsafe fn input_content_rect(hwnd: HWND, mut rect: RECT) -> RECT {
     let edit = is_edit_control(hwnd);
     let line_height = (text_height + if edit { 0 } else { pixels(2, dpi) }).min(height);
     let top = rect.top + (height - line_height) / 2;
-    let horizontal =
-        pixels(if edit { 6 } else { 9 }, dpi).min(((rect.right - rect.left) / 2).max(0));
-    rect.left += horizontal;
-    rect.right -= horizontal;
+    let width = (rect.right - rect.left).max(0);
+    if percent {
+        let right = (width + number_width - suffix_width) / 2;
+        rect.right = rect.left + right.clamp(0, (width - suffix_width).max(0));
+        rect.left = (rect.left + pixels(3, dpi)).min(rect.right);
+    } else {
+        let horizontal = pixels(if edit { 6 } else { 9 }, dpi).min(width / 2);
+        rect.left += horizontal;
+        rect.right -= horizontal;
+    }
     rect.top = top;
     rect.bottom = top + line_height;
     rect
@@ -297,17 +339,22 @@ unsafe extern "system" fn input_theme_proc(
             return 0;
         }
         WM_NCPAINT => {
-            paint_input_frame(hwnd);
+            paint_input_frame(hwnd, data);
             return 0;
         }
         WM_NCHITTEST => return HTCLIENT as isize,
-        WM_MOUSEMOVE if data == 0 => {
+        WM_MOUSEMOVE if data & INPUT_HOVERED == 0 => {
             track_mouse_leave(hwnd);
-            SetWindowSubclass(hwnd, Some(input_theme_proc), subclass, 1);
+            SetWindowSubclass(hwnd, Some(input_theme_proc), subclass, data | INPUT_HOVERED);
             RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
         }
         WM_MOUSELEAVE => {
-            SetWindowSubclass(hwnd, Some(input_theme_proc), subclass, 0);
+            SetWindowSubclass(
+                hwnd,
+                Some(input_theme_proc),
+                subclass,
+                data & !INPUT_HOVERED,
+            );
             RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
         }
         WM_NCDESTROY => {
@@ -315,20 +362,32 @@ unsafe extern "system" fn input_theme_proc(
         }
         _ => {}
     }
+    let percent = data & INPUT_PERCENT != 0;
+    let old_digits = (percent && message == WM_SETTEXT).then(|| GetWindowTextLengthW(hwnd));
     let result = DefSubclassProc(hwnd, message, wparam, lparam);
-    if message == WM_SETFONT {
+    let digits_changed = old_digits.is_some_and(|length| length != GetWindowTextLengthW(hwnd));
+    if message == WM_SETFONT
+        || digits_changed
+        || (percent && matches!(message, WM_SETFOCUS | WM_KILLFOCUS))
+    {
         update_input_metrics(hwnd);
     }
-    if matches!(
-        message,
-        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_THEMECHANGED
-    ) {
+    if percent && message == WM_SETFOCUS {
+        // 等原生鼠标定位结束后再全选，首次输入直接替换原值
+        PostMessageW(hwnd, EM_SETSEL, 0, -1);
+    }
+    if digits_changed
+        || matches!(
+            message,
+            WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | WM_THEMECHANGED
+        )
+    {
         RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_FRAME);
     }
     result
 }
 
-unsafe fn paint_input_frame(hwnd: HWND) {
+unsafe fn paint_input_frame(hwnd: HWND, flags: usize) {
     let mut outer: RECT = zeroed();
     let mut client: RECT = zeroed();
     let mut origin: POINT = zeroed();
@@ -354,25 +413,38 @@ unsafe fn paint_input_frame(hwnd: HWND) {
         ExcludeClipRect(dc, left, top, left + client.right, top + client.bottom);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let enabled = IsWindowEnabled(hwnd) != 0;
-        let mut hover = 0;
-        GetWindowSubclass(
-            hwnd,
-            Some(input_theme_proc),
-            INPUT_THEME_SUBCLASS,
-            &mut hover,
-        );
+        let percent = flags & INPUT_PERCENT != 0;
         let border = if enabled && GetFocus() == hwnd {
             ACCENT
-        } else if enabled && hover != 0 {
+        } else if enabled && (flags & INPUT_HOVERED != 0 || percent) {
             PICKER_BORDER
         } else {
             BORDER
         };
         fill(dc, &rect, BACKGROUND);
+        let outline = inset(rect, pixels(1, dpi));
+        if percent {
+            rounded_gdi(
+                dc,
+                &inset(rect, pixels(2, dpi)),
+                pixels(6, dpi),
+                ACCENT_SOFT,
+            );
+        }
         if !draw_input_outline_antialiased(dc, rect, dpi, border) {
-            let outline = inset(rect, pixels(1, dpi));
             rounded_gdi(dc, &outline, pixels(7, dpi), border);
-            rounded_gdi(dc, &inset(outline, pixels(1, dpi)), pixels(6, dpi), SURFACE);
+            rounded_gdi(
+                dc,
+                &inset(outline, pixels(1, dpi)),
+                pixels(6, dpi),
+                if percent { ACCENT_SOFT } else { SURFACE },
+            );
+        }
+        if percent {
+            font_for(dc, hwnd);
+            SetBkMode(dc, TRANSPARENT as i32);
+            SetTextColor(dc, if enabled { ACCENT } else { DISABLED_TEXT });
+            TextOutW(dc, left + client.right, top, windows_sys::core::w!("%"), 1);
         }
     }
     ReleaseDC(hwnd, dc);

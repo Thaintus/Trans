@@ -286,6 +286,15 @@ pub fn run() -> Result<(), String> {
             {
                 post(hwnd, EVENT_COPY_PATH, 0);
             }
+            if message.message == WM_KEYDOWN
+                && matches!(message.wParam as u16, VK_UP | VK_DOWN | VK_RETURN)
+                && message.hwnd == state.borrow().control(ID_SETTINGS_PERCENT)
+            {
+                if message.wParam != VK_RETURN as usize || message.lParam & (1 << 30) == 0 {
+                    post(hwnd, EVENT_SETTINGS_PERCENT_KEY, message.wParam as isize);
+                }
+                continue;
+            }
             if message.message == WM_KEYDOWN && message.wParam == VK_RETURN as usize {
                 let mut app = state.borrow_mut();
                 if app.settings_page && message.hwnd == app.control(ID_AUTOSTART_INFO) {

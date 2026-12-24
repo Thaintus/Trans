@@ -816,6 +816,16 @@ impl App {
                 (parameter as u32 & 0xff) as u8,
                 parameter as u32 & 0x100 != 0,
             ),
+            EVENT_SETTINGS_PERCENT_KEY if self.settings_page => {
+                let current = self.self_transparency;
+                match parameter as u16 {
+                    VK_UP => self.set_self_transparency(current.saturating_add(1), false),
+                    VK_DOWN => self.set_self_transparency(current.saturating_sub(1), false),
+                    VK_RETURN => self.apply_settings_percent(true),
+                    _ => return,
+                }
+                SendMessageW(self.control(ID_SETTINGS_PERCENT), EM_SETSEL, 0, -1);
+            }
             EVENT_COMMAND => {
                 let id = parameter as u32 & 0xffff;
                 match id as i32 {
@@ -837,6 +847,12 @@ impl App {
                     }
                     ID_SETTINGS => self.show_page(!self.settings_page),
                     ID_SETTINGS_BACK => self.show_page(false),
+                    ID_SETTINGS_PERCENT => {
+                        let commit = (parameter as u32 >> 16) == EN_KILLFOCUS;
+                        if self.settings_page || commit {
+                            self.apply_settings_percent(commit);
+                        }
+                    }
                     ID_AUTOSTART
                         if self.settings_page
                             && (parameter as u32 >> 16) == BN_CLICKED

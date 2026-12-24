@@ -100,6 +100,7 @@ const EVENT_TOPMOST_SYNC: usize = 35;
 const EVENT_DISMISS_PATH: usize = 36;
 const EVENT_HIDE_FROM_TASKBAR: usize = 37;
 const EVENT_COPY_PATH: usize = 38;
+const EVENT_SETTINGS_PERCENT_KEY: usize = 39;
 const HOTKEY_RESTORE: i32 = 1;
 const PLAIN_ESCAPE: Hotkey = Hotkey {
     modifiers: 0,
@@ -155,6 +156,9 @@ const ID_PRESETS_SAVE: i32 = 161;
 const ID_HIDE_FROM_TASKBAR: i32 = 162;
 const ID_PROJECT_LABEL: i32 = 164;
 const ID_PROJECT_LINK: i32 = 165;
+const ID_TRANSPARENCY_TITLE: i32 = 166;
+const ID_SETTINGS_SLIDER: i32 = 167;
+const ID_SETTINGS_PERCENT: i32 = 168;
 const PROJECT_URL: &str = "https://github.com/Thaintus/Trans";
 const ID_PRESET_LABEL: i32 = 170;
 const ID_PRESET_INPUT: i32 = 180;

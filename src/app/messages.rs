@@ -506,6 +506,19 @@ pub(super) unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             let id = (wparam & 0xffff) as i32;
             let notification = ((wparam >> 16) & 0xffff) as u32;
+            if id == ID_SETTINGS_PERCENT {
+                // 设置页同步数值时也会收到 EN_CHANGE，忽略持有可变借用时的回写通知
+                if notification == EN_KILLFOCUS
+                    || (notification == EN_CHANGE
+                        && !state.is_null()
+                        && (*state).try_borrow().is_ok_and(|app| {
+                            app.settings_page && lparam as HWND == app.control(id)
+                        }))
+                {
+                    post(hwnd, EVENT_COMMAND, wparam as isize);
+                }
+                return 0;
+            }
             if id == ID_AUTOSTART_INFO {
                 // 自绘按钮由系统识别双击，第一次单击不触碰剪贴板
                 if notification == BN_DBLCLK {
@@ -583,7 +596,7 @@ pub(super) unsafe extern "system" fn window_proc(
                         queue_layout(hwnd);
                     }
                 }
-                ID_SELF_SLIDER if IsWindowVisible(lparam as HWND) != 0 => {
+                ID_SELF_SLIDER | ID_SETTINGS_SLIDER if IsWindowVisible(lparam as HWND) != 0 => {
                     // 拖动时实时预览，松开或键盘调整结束后才写入配置
                     let save = (wparam as u32 & 0xffff) != TB_THUMBTRACK;
                     let parameter = percent.clamp(0, MAX_SELF_TRANSPARENCY as isize)
@@ -859,6 +872,22 @@ pub(super) unsafe extern "system" fn window_proc(
             };
             return 0;
         }
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC
+            if GetDlgCtrlID(lparam as HWND) == ID_SETTINGS_PERCENT =>
+        {
+            let hdc = wparam as HDC;
+            SetTextColor(
+                hdc,
+                if IsWindowEnabled(lparam as HWND) != 0 {
+                    ACCENT
+                } else {
+                    theme::DISABLED_TEXT
+                },
+            );
+            SetBkColor(hdc, theme::ACCENT_SOFT);
+            SetDCBrushColor(hdc, theme::ACCENT_SOFT);
+            return GetStockObject(DC_BRUSH) as isize;
+        }
         WM_CTLCOLOREDIT
             if GetDlgCtrlID(lparam as HWND) == ID_HOTKEY_INPUT
                 || (ID_PRESET_INPUT..ID_PRESET_INPUT + 5)
@@ -896,8 +925,15 @@ pub(super) unsafe extern "system" fn window_proc(
                         TEXT
                     }
                 }
-                ID_TARGET | ID_CHANGED_TITLE | ID_SETTINGS_TITLE | ID_BASIC_TITLE
-                | ID_MINI_TITLE | ID_HOTKEY_TITLE | ID_PRESETS_TITLE | ID_VERSION_TITLE => TEXT,
+                ID_TARGET
+                | ID_CHANGED_TITLE
+                | ID_SETTINGS_TITLE
+                | ID_BASIC_TITLE
+                | ID_MINI_TITLE
+                | ID_TRANSPARENCY_TITLE
+                | ID_HOTKEY_TITLE
+                | ID_PRESETS_TITLE
+                | ID_VERSION_TITLE => TEXT,
                 _ => MUTED,
             };
             SetTextColor(hdc, color);

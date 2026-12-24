@@ -272,7 +272,7 @@ unsafe extern "system" fn trackbar_theme_proc(
         && GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & TBS_VERT == 0
     {
         // 子控件的新尺寸生效后再排队布局，避免晚到的 DPI 通知清除有效圆心
-        crate::app::invalidate_main_layout(GetParent(hwnd));
+        crate::app::invalidate_main_layout(GetAncestor(hwnd, GA_ROOT));
     }
     result
 }

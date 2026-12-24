@@ -18,6 +18,9 @@ pub(super) fn settings_body_control(id: i32) -> bool {
             | ID_PRIVACY
             | ID_LANGUAGE_LABEL
             | ID_LANGUAGE
+            | ID_TRANSPARENCY_TITLE
+            | ID_SETTINGS_SLIDER
+            | ID_SETTINGS_PERCENT
             | ID_HOTKEY_TITLE
             | ID_HOTKEY_LABEL
             | ID_HOTKEY_INPUT
@@ -47,7 +50,7 @@ pub(super) fn control_caption(id: i32) -> Option<&'static str> {
         ID_SELF_SLIDER => tr("Trans 自身透明度", "Trans window transparency"),
         ID_MINI_BACK => tr("返回项目列表", "Back to windows"),
         ID_MINI_OPEN => tr("打开该应用窗口", "Open this app window"),
-        5 => tr("透明度", "Transparency"),
+        5 | ID_TRANSPARENCY_TITLE | ID_SETTINGS_SLIDER => tr("透明度", "Transparency"),
         ID_RESTORE => tr("恢复当前", "Restore current"),
         ID_RESTORE_ALL | ID_HOTKEY_LABEL => tr("恢复全部", "Restore all"),
         ID_SETTINGS | ID_SETTINGS_TITLE => tr("设置", "Settings"),
@@ -149,6 +152,16 @@ pub(super) unsafe fn set_control_visible(hwnd: HWND, visible: bool) {
     let shown = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0;
     if shown != visible {
         if !visible && GetCapture() == hwnd {
+            if matches!(GetDlgCtrlID(hwnd), ID_SELF_SLIDER | ID_SETTINGS_SLIDER) {
+                // 切换页面或缩窄迷你窗口会打断拖动，保留最后预览的数值
+                let percent =
+                    SendMessageW(hwnd, TBM_GETPOS, 0, 0).clamp(0, MAX_SELF_TRANSPARENCY as isize);
+                post(
+                    GetAncestor(hwnd, GA_ROOT),
+                    EVENT_SELF_SLIDER,
+                    percent | 0x100,
+                );
+            }
             ReleaseCapture();
         }
         ShowWindow(hwnd, if visible { SW_SHOW } else { SW_HIDE });
@@ -442,6 +455,28 @@ impl App {
             ID_AUTOSTART_INFO,
             WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
+        self.add("STATIC", "", ID_TRANSPARENCY_TITLE, heading)?;
+        self.add(
+            "msctls_trackbar32",
+            "",
+            ID_SETTINGS_SLIDER,
+            WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
+        )?;
+        self.add(
+            "EDIT",
+            "0",
+            ID_SETTINGS_PERCENT,
+            WS_TABSTOP | ES_NUMBER as u32 | ES_RIGHT as u32 | ES_AUTOHSCROLL as u32,
+        )?;
+        let percent = self.control(ID_SETTINGS_PERCENT);
+        SendMessageW(percent, EM_SETLIMITTEXT, 3, 0);
+        if !theme::install_percent_input_theme(percent) {
+            return Err(tr(
+                "无法初始化透明度输入样式",
+                "Cannot initialize the transparency input style",
+            )
+            .into());
+        }
         self.add("STATIC", "", ID_HOTKEY_TITLE, heading)?;
         self.add(
             "BUTTON",
@@ -680,14 +715,12 @@ impl App {
         SendMessageW(self.control(ID_MINI_SLIDER), TBM_SETRANGEMAX, 1, 100);
         SendMessageW(self.control(ID_MINI_SLIDER), TBM_SETPAGESIZE, 0, 5);
         SendMessageW(self.control(ID_MINI_SLIDER), TBM_SETPOS, 1, 100);
-        SendMessageW(self.control(ID_SELF_SLIDER), TBM_SETRANGEMIN, 0, 0);
-        SendMessageW(
-            self.control(ID_SELF_SLIDER),
-            TBM_SETRANGEMAX,
-            1,
-            MAX_SELF_TRANSPARENCY as isize,
-        );
-        SendMessageW(self.control(ID_SELF_SLIDER), TBM_SETPAGESIZE, 0, 5);
+        for id in [ID_SELF_SLIDER, ID_SETTINGS_SLIDER] {
+            let slider = self.control(id);
+            SendMessageW(slider, TBM_SETRANGEMIN, 0, 0);
+            SendMessageW(slider, TBM_SETRANGEMAX, 1, MAX_SELF_TRANSPARENCY as isize);
+            SendMessageW(slider, TBM_SETPAGESIZE, 0, 5);
+        }
         self.sync_tray_options();
         SetWindowPos(
             hwnd,
@@ -838,6 +871,8 @@ impl App {
             ID_CHANGED_LIST,
             ID_SETTINGS,
             ID_SELF_SLIDER,
+            ID_SETTINGS_SLIDER,
+            ID_SETTINGS_PERCENT,
         ] {
             EnableWindow(self.control(id), interactive as i32);
         }
